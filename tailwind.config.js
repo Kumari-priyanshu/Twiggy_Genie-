@@ -3,7 +3,7 @@ export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   theme: {
     extend: {
-      colors: {
+      colors: { 
         twiggy: {
           50: '#fff7ed',
           100: '#ffedd5',
