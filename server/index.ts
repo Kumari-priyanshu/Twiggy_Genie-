@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { detectLLMConfig, PORT, ROOT_DIR } from './config.js';
 import { seedDatabase } from './db/seed.js';
-import { handleMcpRequest } from './mcp/server.js';
+import { handleMcpRequest } from './mcp/server.js'; 
 import { authRouter } from './routes/auth.js';
 import { chatRouter } from './routes/chat.js';
 import { commerceRouter } from './routes/commerce.js';
