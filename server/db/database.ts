@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import initSqlJs, { type Database, type SqlValue } from 'sql.js';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath } from 'node:url'; 
 import { DATA_DIR, DB_PATH } from '../config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
