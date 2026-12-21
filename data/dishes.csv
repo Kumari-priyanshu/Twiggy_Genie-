@@ -1,4 +1,4 @@
-id,restaurantId,name,description,category,cuisine,diet,jainFriendly,spiceLevel,allergens,price,prepTime,rating,isBestseller,available
+id,restaurantId,name,description,category,cuisine,diet,jainFriendly,spiceLevel,allergens,price,prepTime,rating,isBestseller,available 
 dish_0001,rest_001,Spicy Chana Masala Bowl,Tangy North Indian chickpea bowl with basmati rice — dairy-free & peanut-free.,Mains,North Indian,veg,false,spicy,[],215,12,3.7,true,true
 dish_0002,rest_001,Egg Dum Biryani,Classic dum biryani topped with two masala-roasted eggs.,Biryani,Biryani,eggetarian,false,medium,"[""eggs"",""dairy""]",245,12,3.8,true,true
 dish_0003,rest_001,Hyderabadi Chicken Dum Biryani,Aromatic basmati rice layered with spiced chicken and saffron.,Biryani,Biryani,nonveg,false,spicy,"[""dairy""]",340,19,4.2,true,true
