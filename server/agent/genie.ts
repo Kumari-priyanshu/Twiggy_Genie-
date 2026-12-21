@@ -5,7 +5,7 @@ import { detectLLMConfig, HIGH_VALUE_THRESHOLD, PUBLIC_BASE_URL } from '../confi
 import { dbAll, dbRun } from '../db/database.js';
 import { detectPromptInjection, normalizeAllergen, wrapUntrustedForLLM } from '../lib/guardrails.js';
 import { getUserPreferenceMemory } from '../lib/memory.js';
-import type { Diet, SpiceLevel, ToolTraceEntry, UserProfile } from '../lib/types.js';
+import type { Diet, SpiceLevel, ToolTraceEntry, UserProfile } from '../lib/types.js'; 
 
 export interface GenieCallbacks {
   onToken?: (delta: string) => void;
