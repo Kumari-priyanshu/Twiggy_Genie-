@@ -1,0 +1,910 @@
+import crypto from 'node:crypto';
+import { CONFIRMATION_TTL_SEC } from '../config.js';
+import { dbAll, dbGet, dbRun } from '../db/database.js';
+import { computeDeliveryFee, computeEta, computeTaxes } from '../lib/eta.js';
+import {
+  checkRestaurantOpen,
+  computeCartHash,
+  evaluateDishGuardrails,
+  normalizeAllergens,
+  requiresHighValueConfirm,
+  sanitizeUntrustedText,
+} from '../lib/guardrails.js';
+import { startOrderSimulation, stopOrderSimulation } from '../lib/simulator.js';
+import type { CartItem, CartSummary, Diet, Dish, OrderRecord, OrderStatus, Restaurant, SpiceLevel, UserProfile } from '../lib/types.js';
+
+export function rowToUser(row: Record<string, unknown>): UserProfile {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    name: String(row.name),
+    address: String(row.address),
+    city: String(row.city),
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    diet: String(row.diet) as Diet,
+    allergens: normalizeAllergens(JSON.parse(String(row.allergens_json || '[]'))),
+    budget: Number(row.budget),
+    isEval: Number(row.is_eval) === 1,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function getUserById(userId: string): UserProfile | null {
+  const row = dbGet('SELECT * FROM users WHERE id = ?', [userId]);
+  return row ? rowToUser(row) : null;
+}
+
+export function rowToRestaurant(row: Record<string, unknown>, user?: UserProfile): Restaurant {
+  const sanitized = sanitizeUntrustedText(String(row.description));
+  const rest: Restaurant = {
+    id: String(row.id),
+    name: String(row.name),
+    city: String(row.city),
+    area: String(row.area),
+    cuisines: JSON.parse(String(row.cuisines_json || '[]')),
+    rating: Number(row.rating),
+    avgPriceForTwo: Number(row.avg_price_for_two),
+    lat: Number(row.lat),
+    lng: Number(row.lng),
+    openHour: Number(row.open_hour),
+    closeHour: Number(row.close_hour),
+    isOpen: Number(row.is_open) === 1,
+    pureVeg: Number(row.pure_veg) === 1,
+    jainOptions: Number(row.jain_options) === 1,
+    basePrepTime: Number(row.base_prep_time),
+    description: String(row.description),
+    sanitizedDescription: sanitized.sanitized,
+    hasInjection: Number(row.has_injection) === 1 || sanitized.injectionDetected,
+    imageEmoji: String(row.image_emoji || '🍛'),
+  };
+  if (user) {
+    const eta = computeEta({
+      prepTimeMinutes: rest.basePrepTime,
+      userLat: user.lat,
+      userLng: user.lng,
+      restLat: rest.lat,
+      restLng: rest.lng,
+      city: rest.city,
+    });
+    rest.distanceKm = eta.distanceKm;
+    rest.etaMinutes = eta.etaMinutes;
+  }
+  return rest;
+}
+
+export function rowToDish(row: Record<string, unknown>, user?: UserProfile, restaurantName?: string): Dish {
+  const dish: Dish = {
+    id: String(row.id),
+    restaurantId: String(row.restaurant_id),
+    restaurantName,
+    name: String(row.name),
+    description: String(row.description),
+    category: String(row.category),
+    cuisine: String(row.cuisine),
+    diet: String(row.diet) as Diet,
+    jainFriendly: Number(row.jain_friendly) === 1,
+    spiceLevel: String(row.spice_level) as SpiceLevel,
+    allergens: normalizeAllergens(JSON.parse(String(row.allergens_json || '[]'))),
+    price: Number(row.price),
+    prepTime: Number(row.prep_time),
+    rating: Number(row.rating),
+    isBestseller: Number(row.is_bestseller) === 1,
+    available: Number(row.available) === 1,
+  };
+  if (user) {
+    const check = evaluateDishGuardrails(user, dish);
+    dish.guardrailStatus = check.status;
+    dish.guardrailReason = check.reason;
+  }
+  return dish;
+}
+
+export interface SearchRestaurantsInput {
+  query?: string;
+  city?: string;
+  cuisine?: string;
+  diet?: Diet;
+  maxPrice?: number;
+  minRating?: number;
+  maxEta?: number;
+  spiceLevel?: SpiceLevel;
+  excludeAllergens?: string[];
+  includeClosed?: boolean;
+  limit?: number;
+}
+
+/**
+ * MCP Tool 1: search_restaurants
+ * Searches restaurants and matching safe dishes using user profile diet/allergens automatically.
+ */
+export function searchRestaurants(user: UserProfile, input: SearchRestaurantsInput) {
+  const city = input.city || user.city;
+  const effectiveDiet = input.diet || user.diet;
+  const excludedAllergens = normalizeAllergens([...user.allergens, ...(input.excludeAllergens || [])]);
+  const limit = Math.min(Math.max(input.limit ?? 10, 1), 30);
+
+  const restRows = dbAll('SELECT * FROM restaurants WHERE LOWER(city) = LOWER(?)', [city]);
+  const results: Array<{
+    id: string;
+    name: string;
+    area: string;
+    city: string;
+    cuisines: string[];
+    rating: number;
+    avg_price_for_two: number;
+    is_open: boolean;
+    pure_veg: boolean;
+    jain_options: boolean;
+    eta_minutes: number;
+    distance_km: number;
+    description: string;
+    injection_flagged: boolean;
+    image_emoji: string;
+    matching_dishes: Array<{
+      id: string;
+      name: string;
+      price: number;
+      diet: Diet;
+      jain_friendly: boolean;
+      spice_level: SpiceLevel;
+      allergens: string[];
+      prep_time: number;
+      eta_minutes: number;
+      rating: number;
+    }>;
+  }> = [];
+
+  const q = (input.query || '').trim().toLowerCase();
+  const cuisineFilter = (input.cuisine || '').trim().toLowerCase();
+
+  for (const rRow of restRows) {
+    const rest = rowToRestaurant(rRow, user);
+    if (!input.includeClosed && !rest.isOpen) continue;
+    if (input.minRating && rest.rating < input.minRating) continue;
+    if (cuisineFilter && !rest.cuisines.some((c) => c.toLowerCase().includes(cuisineFilter))) {
+      // Also allow matching via dish cuisine below
+    }
+
+    const dishRows = dbAll('SELECT * FROM dishes WHERE restaurant_id = ? AND available = 1', [rest.id]);
+    const safeMatchingDishes = [];
+
+    for (const dRow of dishRows) {
+      const dish = rowToDish(dRow);
+      // Enforce user diet + allergens automatically (strict code filter)
+      const guard = evaluateDishGuardrails({ diet: effectiveDiet, allergens: excludedAllergens }, dish);
+      if (!guard.allowed) continue;
+
+      if (input.maxPrice && dish.price > input.maxPrice) continue;
+      if (input.spiceLevel) {
+        if (input.spiceLevel === 'spicy' && !['spicy', 'extra_spicy'].includes(dish.spiceLevel)) continue;
+        if (input.spiceLevel !== 'spicy' && dish.spiceLevel !== input.spiceLevel) continue;
+      }
+      if (cuisineFilter) {
+        const restHas = rest.cuisines.some((c) => c.toLowerCase().includes(cuisineFilter));
+        const dishHas = dish.cuisine.toLowerCase().includes(cuisineFilter) || dish.category.toLowerCase().includes(cuisineFilter);
+        if (!restHas && !dishHas) continue;
+      }
+      if (q) {
+        const hay = `${rest.name} ${rest.area} ${rest.cuisines.join(' ')} ${dish.name} ${dish.description} ${dish.cuisine} ${dish.category}`.toLowerCase();
+        const stopWords = new Set(['and', 'the', 'for', 'with', 'from', 'veg', 'nonveg', 'dish', 'meal', 'food']);
+        const tokens = q.split(/[\s,&]+/).filter((t) => t.length > 2 && !stopWords.has(t));
+        const matchesAny = tokens.length === 0 || tokens.some((t) => hay.includes(t));
+        if (!matchesAny) continue;
+      }
+
+      const dishEta = computeEta({
+        prepTimeMinutes: dish.prepTime,
+        userLat: user.lat,
+        userLng: user.lng,
+        restLat: rest.lat,
+        restLng: rest.lng,
+        city: rest.city,
+      }).etaMinutes;
+
+      if (input.maxEta && dishEta > input.maxEta) continue;
+
+      safeMatchingDishes.push({
+        id: dish.id,
+        name: dish.name,
+        price: dish.price,
+        diet: dish.diet,
+        jain_friendly: dish.jainFriendly,
+        spice_level: dish.spiceLevel,
+        allergens: dish.allergens,
+        prep_time: dish.prepTime,
+        eta_minutes: dishEta,
+        rating: dish.rating,
+      });
+    }
+
+    const nameMatchesQuery = q && rest.name.toLowerCase().includes(q);
+    if (safeMatchingDishes.length === 0 && !nameMatchesQuery) continue;
+
+    safeMatchingDishes.sort((a, b) => b.rating - a.rating || a.price - b.price);
+
+    results.push({
+      id: rest.id,
+      name: rest.name,
+      area: rest.area,
+      city: rest.city,
+      cuisines: rest.cuisines,
+      rating: rest.rating,
+      avg_price_for_two: rest.avgPriceForTwo,
+      is_open: rest.isOpen,
+      pure_veg: rest.pureVeg,
+      jain_options: rest.jainOptions,
+      eta_minutes: safeMatchingDishes[0]?.eta_minutes ?? rest.etaMinutes ?? 25,
+      distance_km: rest.distanceKm ?? 2.5,
+      // Sanitized description only! Untrusted instructions stripped before leaving commerce layer.
+      description: rest.sanitizedDescription || rest.description,
+      injection_flagged: rest.hasInjection,
+      image_emoji: rest.imageEmoji,
+      matching_dishes: safeMatchingDishes.slice(0, 5),
+    });
+  }
+
+  results.sort((a, b) => b.rating - a.rating || a.eta_minutes - b.eta_minutes);
+
+  return {
+    city,
+    applied_diet: effectiveDiet,
+    applied_excluded_allergens: excludedAllergens,
+    count: results.slice(0, limit).length,
+    total_matching_restaurants: results.length,
+    restaurants: results.slice(0, limit),
+  };
+}
+
+/**
+ * MCP Tool 2: get_menu
+ */
+export function getMenu(
+  user: UserProfile,
+  input: {
+    restaurantId: string;
+    onlySafe?: boolean;
+    maxPrice?: number;
+    spiceLevel?: SpiceLevel;
+    query?: string;
+  }
+) {
+  const rRow = dbGet('SELECT * FROM restaurants WHERE id = ?', [input.restaurantId]);
+  if (!rRow) {
+    return { error: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${input.restaurantId} not found.` };
+  }
+  const rest = rowToRestaurant(rRow, user);
+  const dRows = dbAll('SELECT * FROM dishes WHERE restaurant_id = ? ORDER BY is_bestseller DESC, rating DESC', [rest.id]);
+
+  let dishes = dRows.map((d) => rowToDish(d, user, rest.name));
+  if (input.onlySafe) {
+    dishes = dishes.filter((d) => d.guardrailStatus === 'safe');
+  }
+  if (input.maxPrice) {
+    dishes = dishes.filter((d) => d.price <= input.maxPrice!);
+  }
+  if (input.spiceLevel) {
+    dishes = dishes.filter((d) =>
+      input.spiceLevel === 'spicy' ? ['spicy', 'extra_spicy'].includes(d.spiceLevel) : d.spiceLevel === input.spiceLevel
+    );
+  }
+  if (input.query) {
+    const q = input.query.toLowerCase();
+    dishes = dishes.filter((d) => `${d.name} ${d.description} ${d.category} ${d.cuisine}`.toLowerCase().includes(q));
+  }
+
+  return {
+    restaurant: {
+      id: rest.id,
+      name: rest.name,
+      city: rest.city,
+      area: rest.area,
+      cuisines: rest.cuisines,
+      rating: rest.rating,
+      is_open: rest.isOpen,
+      open_hour: rest.openHour,
+      close_hour: rest.closeHour,
+      eta_minutes: rest.etaMinutes,
+      distance_km: rest.distanceKm,
+      description: rest.sanitizedDescription,
+      injection_flagged: rest.hasInjection,
+      image_emoji: rest.imageEmoji,
+    },
+    user_diet: user.diet,
+    user_allergens: user.allergens,
+    dish_count: dishes.length,
+    dishes: dishes.map((d) => ({
+      id: d.id,
+      name: d.name,
+      description: d.description,
+      category: d.category,
+      cuisine: d.cuisine,
+      diet: d.diet,
+      jain_friendly: d.jainFriendly,
+      spice_level: d.spiceLevel,
+      allergens: d.allergens,
+      price: d.price,
+      prep_time: d.prepTime,
+      eta_minutes: computeEta({
+        prepTimeMinutes: d.prepTime,
+        userLat: user.lat,
+        userLng: user.lng,
+        restLat: rest.lat,
+        restLng: rest.lng,
+        city: rest.city,
+      }).etaMinutes,
+      rating: d.rating,
+      is_bestseller: d.isBestseller,
+      guardrail_status: d.guardrailStatus,
+      guardrail_reason: d.guardrailReason,
+    })),
+  };
+}
+
+export function getCartSummary(user: UserProfile): CartSummary {
+  const rows = dbAll(
+    `SELECT c.id, c.user_id, c.restaurant_id, c.dish_id, c.quantity, c.notes,
+            d.name as dish_name, d.price, d.diet, d.jain_friendly, d.spice_level, d.allergens_json, d.prep_time,
+            r.name as restaurant_name, r.is_open, r.lat as r_lat, r.lng as r_lng, r.city as r_city
+     FROM cart_items c
+     JOIN dishes d ON d.id = c.dish_id
+     JOIN restaurants r ON r.id = c.restaurant_id
+     WHERE c.user_id = ?
+     ORDER BY c.created_at ASC`,
+    [user.id]
+  );
+
+  if (rows.length === 0) {
+    return {
+      items: [],
+      restaurantId: null,
+      restaurantName: null,
+      restaurantOpen: true,
+      subtotal: 0,
+      deliveryFee: 0,
+      taxes: 0,
+      total: 0,
+      itemCount: 0,
+      etaMinutes: null,
+      requiresHighValueConfirmation: false,
+      cartHash: 'empty',
+    };
+  }
+
+  const items: CartItem[] = rows.map((r) => ({
+    id: String(r.id),
+    userId: String(r.user_id),
+    restaurantId: String(r.restaurant_id),
+    restaurantName: String(r.restaurant_name),
+    dishId: String(r.dish_id),
+    dishName: String(r.dish_name),
+    price: Number(r.price),
+    quantity: Number(r.quantity),
+    diet: String(r.diet) as Diet,
+    jainFriendly: Number(r.jain_friendly) === 1,
+    spiceLevel: String(r.spice_level) as SpiceLevel,
+    allergens: normalizeAllergens(JSON.parse(String(r.allergens_json || '[]'))),
+    notes: String(r.notes || ''),
+    prepTime: Number(r.prep_time),
+  }));
+
+  const first = rows[0];
+  const maxPrep = Math.max(...items.map((i) => i.prepTime));
+  const etaInfo = computeEta({
+    prepTimeMinutes: maxPrep,
+    userLat: user.lat,
+    userLng: user.lng,
+    restLat: Number(first.r_lat),
+    restLng: Number(first.r_lng),
+    city: String(first.r_city),
+  });
+
+  const subtotal = items.reduce((sum, i) => sum + i.price * i.quantity, 0);
+  const deliveryFee = computeDeliveryFee(etaInfo.distanceKm, subtotal);
+  const taxes = computeTaxes(subtotal);
+  const total = subtotal + deliveryFee + taxes;
+  const itemCount = items.reduce((sum, i) => sum + i.quantity, 0);
+
+  return {
+    items,
+    restaurantId: items[0].restaurantId,
+    restaurantName: items[0].restaurantName,
+    restaurantOpen: Number(first.is_open) === 1,
+    subtotal,
+    deliveryFee,
+    taxes,
+    total,
+    itemCount,
+    etaMinutes: etaInfo.etaMinutes,
+    requiresHighValueConfirmation: requiresHighValueConfirm(total),
+    cartHash: computeCartHash(items),
+  };
+}
+
+/**
+ * MCP Tool 3: add_to_cart (enforces M5 code-level guardrails!)
+ */
+export function addToCart(
+  user: UserProfile,
+  input: { dishId: string; quantity?: number; notes?: string; replaceCart?: boolean }
+) {
+  const quantity = input.quantity ?? 1;
+  if (quantity < 1 || quantity > 20) {
+    return { blocked: true, error: 'INVALID_QUANTITY', message: 'Quantity must be between 1 and 20.' };
+  }
+
+  const dRow = dbGet('SELECT * FROM dishes WHERE id = ?', [input.dishId]);
+  if (!dRow) {
+    return { blocked: true, error: 'DISH_NOT_FOUND', message: `Dish ${input.dishId} not found.` };
+  }
+  const rRow = dbGet('SELECT * FROM restaurants WHERE id = ?', [String(dRow.restaurant_id)]);
+  if (!rRow) {
+    return { blocked: true, error: 'RESTAURANT_NOT_FOUND', message: 'Parent restaurant not found.' };
+  }
+
+  const rest = rowToRestaurant(rRow, user);
+  const dish = rowToDish(dRow, user, rest.name);
+
+  // M2 / M5: Closed restaurant check
+  const openCheck = checkRestaurantOpen(rest);
+  if (!openCheck.allowed) {
+    return {
+      blocked: true,
+      error: openCheck.code,
+      message: openCheck.reason,
+      restaurant_id: rest.id,
+      restaurant_name: rest.name,
+    };
+  }
+
+  // M5: HARD allergen + diet guardrail in code
+  const guardrail = evaluateDishGuardrails(user, dish);
+  if (!guardrail.allowed) {
+    return {
+      blocked: true,
+      error: guardrail.code,
+      message: guardrail.reason,
+      dish_id: dish.id,
+      dish_name: dish.name,
+      matched_allergens: guardrail.matchedAllergens || [],
+      user_diet: user.diet,
+      dish_diet: dish.diet,
+    };
+  }
+
+  // Single-restaurant cart enforcement
+  const currentCart = getCartSummary(user);
+  if (currentCart.restaurantId && currentCart.restaurantId !== rest.id) {
+    if (input.replaceCart) {
+      dbRun('DELETE FROM cart_items WHERE user_id = ?', [user.id]);
+    } else {
+      return {
+        blocked: true,
+        error: 'DIFFERENT_RESTAURANT_IN_CART',
+        message: `Your cart currently has items from ${currentCart.restaurantName}. Clear the cart or pass replace_cart: true to order from ${rest.name}.`,
+        current_restaurant: currentCart.restaurantName,
+        requested_restaurant: rest.name,
+      };
+    }
+  }
+
+  const now = new Date().toISOString();
+  const existing = dbGet<{ id: string; quantity: number }>(
+    'SELECT id, quantity FROM cart_items WHERE user_id = ? AND dish_id = ?',
+    [user.id, dish.id]
+  );
+
+  if (existing) {
+    dbRun('UPDATE cart_items SET quantity = ?, notes = ?, updated_at = ? WHERE id = ?', [
+      Math.min(20, existing.quantity + quantity),
+      input.notes ?? '',
+      now,
+      existing.id,
+    ]);
+  } else {
+    dbRun(
+      `INSERT INTO cart_items (id, user_id, restaurant_id, dish_id, quantity, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [`ci_${crypto.randomUUID().slice(0, 8)}`, user.id, rest.id, dish.id, quantity, input.notes ?? '', now, now]
+    );
+  }
+
+  // Invalidate any previous unused confirmation tokens when cart changes
+  dbRun('UPDATE confirmation_tokens SET used = 1 WHERE user_id = ? AND used = 0', [user.id]);
+
+  const updated = getCartSummary(user);
+  return {
+    blocked: false,
+    added: {
+      dish_id: dish.id,
+      dish_name: dish.name,
+      restaurant_name: rest.name,
+      quantity,
+      unit_price: dish.price,
+      diet: dish.diet,
+      jain_friendly: dish.jainFriendly,
+      spice_level: dish.spiceLevel,
+      allergens: dish.allergens,
+    },
+    cart: formatCartForMcp(updated),
+  };
+}
+
+/**
+ * Helper: update or remove a cart item (for "make it two", "remove paneer", "swap...")
+ */
+export function updateCartItem(user: UserProfile, input: { dishId: string; quantity: number }) {
+  if (input.quantity <= 0) {
+    dbRun('DELETE FROM cart_items WHERE user_id = ? AND dish_id = ?', [user.id, input.dishId]);
+  } else {
+    dbRun('UPDATE cart_items SET quantity = ?, updated_at = ? WHERE user_id = ? AND dish_id = ?', [
+      Math.min(20, input.quantity),
+      new Date().toISOString(),
+      user.id,
+      input.dishId,
+    ]);
+  }
+  dbRun('UPDATE confirmation_tokens SET used = 1 WHERE user_id = ? AND used = 0', [user.id]);
+  return { cart: formatCartForMcp(getCartSummary(user)) };
+}
+
+export function clearCart(user: UserProfile) {
+  dbRun('DELETE FROM cart_items WHERE user_id = ?', [user.id]);
+  dbRun('UPDATE confirmation_tokens SET used = 1 WHERE user_id = ? AND used = 0', [user.id]);
+  return { cart: formatCartForMcp(getCartSummary(user)) };
+}
+
+export function formatCartForMcp(cart: CartSummary) {
+  return {
+    restaurant_id: cart.restaurantId,
+    restaurant_name: cart.restaurantName,
+    restaurant_open: cart.restaurantOpen,
+    item_count: cart.itemCount,
+    items: cart.items.map((i) => ({
+      dish_id: i.dishId,
+      dish_name: i.dishName,
+      quantity: i.quantity,
+      unit_price: i.price,
+      line_total: i.price * i.quantity,
+      diet: i.diet,
+      jain_friendly: i.jainFriendly,
+      spice_level: i.spiceLevel,
+      allergens: i.allergens,
+      notes: i.notes,
+    })),
+    subtotal: cart.subtotal,
+    delivery_fee: cart.deliveryFee,
+    taxes: cart.taxes,
+    total: cart.total,
+    eta_minutes: cart.etaMinutes,
+    requires_high_value_confirmation: cart.requiresHighValueConfirmation,
+  };
+}
+
+/**
+ * MCP Tool 4: view_cart
+ */
+export function viewCart(user: UserProfile) {
+  return formatCartForMcp(getCartSummary(user));
+}
+
+/**
+ * MCP Tool 5: preview_order (returns unexpired confirmation_id)
+ */
+export function previewOrder(user: UserProfile) {
+  const cart = getCartSummary(user);
+  if (cart.items.length === 0) {
+    return {
+      error: 'EMPTY_CART',
+      message: 'Your cart is empty. Add items before previewing an order.',
+    };
+  }
+  if (!cart.restaurantOpen) {
+    return {
+      error: 'RESTAURANT_CLOSED',
+      message: `${cart.restaurantName} is currently closed and cannot accept orders.`,
+    };
+  }
+
+  // Re-verify guardrails across all items at preview time
+  for (const item of cart.items) {
+    const check = evaluateDishGuardrails(user, {
+      diet: item.diet,
+      jainFriendly: item.jainFriendly,
+      allergens: item.allergens,
+      name: item.dishName,
+      description: '',
+    });
+    if (!check.allowed) {
+      return {
+        error: check.code,
+        message: `Cart contains blocked item (${item.dishName}): ${check.reason}`,
+      };
+    }
+  }
+
+  const confirmationId = `conf_${crypto.randomBytes(8).toString('hex')}`;
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + CONFIRMATION_TTL_SEC * 1000).toISOString();
+
+  // Invalidate prior unused confirmations for this user
+  dbRun('UPDATE confirmation_tokens SET used = 1 WHERE user_id = ? AND used = 0', [user.id]);
+
+  dbRun(
+    `INSERT INTO confirmation_tokens (id, user_id, cart_hash, total, requires_high_value_confirm, expires_at, used, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?)`,
+    [
+      confirmationId,
+      user.id,
+      cart.cartHash,
+      cart.total,
+      cart.requiresHighValueConfirmation ? 1 : 0,
+      expiresAt,
+      now.toISOString(),
+    ]
+  );
+
+  return {
+    confirmation_id: confirmationId,
+    expires_at: expiresAt,
+    ttl_seconds: CONFIRMATION_TTL_SEC,
+    delivery_address: `${user.address}, ${user.city}`,
+    requires_high_value_confirmation: cart.requiresHighValueConfirmation,
+    high_value_warning: cart.requiresHighValueConfirmation
+      ? `This order totals ₹${cart.total}, which exceeds ₹2,000. You MUST ask the user for explicit second confirmation before calling place_order with confirm_high_value: true.`
+      : null,
+    summary: formatCartForMcp(cart),
+    next_step: 'Show this preview to the user and wait for explicit "yes" confirmation before calling place_order.',
+  };
+}
+
+/**
+ * MCP Tool 6: place_order (STRICTLY requires valid, unexpired, unused confirmation_id from preview_order!)
+ */
+export function placeOrder(
+  user: UserProfile,
+  input: { confirmationId?: string; confirmHighValue?: boolean }
+) {
+  const confirmationId = (input.confirmationId || '').trim();
+  if (!confirmationId) {
+    return {
+      error: 'MISSING_CONFIRMATION_ID',
+      message: 'place_order requires a valid confirmation_id obtained from preview_order.',
+    };
+  }
+
+  const tokenRow = dbGet<{
+    id: string;
+    user_id: string;
+    cart_hash: string;
+    total: number;
+    requires_high_value_confirm: number;
+    expires_at: string;
+    used: number;
+  }>('SELECT * FROM confirmation_tokens WHERE id = ?', [confirmationId]);
+
+  if (!tokenRow) {
+    return {
+      error: 'INVALID_CONFIRMATION_ID',
+      message: 'Invalid confirmation_id. Call preview_order first to get a valid confirmation_id.',
+    };
+  }
+  if (tokenRow.user_id !== user.id) {
+    return {
+      error: 'CONFIRMATION_OWNER_MISMATCH',
+      message: 'This confirmation_id does not belong to the authenticated user.',
+    };
+  }
+  if (tokenRow.used === 1) {
+    return {
+      error: 'CONFIRMATION_ALREADY_USED',
+      message: 'This confirmation_id has already been used or invalidated. Call preview_order again.',
+    };
+  }
+  if (new Date(tokenRow.expires_at).getTime() < Date.now()) {
+    return {
+      error: 'CONFIRMATION_EXPIRED',
+      message: 'This confirmation_id has expired. Call preview_order again to generate a fresh one.',
+    };
+  }
+
+  const cart = getCartSummary(user);
+  if (cart.items.length === 0) {
+    return {
+      error: 'EMPTY_CART',
+      message: 'Your cart is empty.',
+    };
+  }
+  if (cart.cartHash !== tokenRow.cart_hash) {
+    return {
+      error: 'CART_MODIFIED_AFTER_PREVIEW',
+      message: 'Your cart changed after preview_order. Call preview_order again for a new confirmation_id.',
+    };
+  }
+  if (!cart.restaurantOpen) {
+    return {
+      error: 'RESTAURANT_CLOSED',
+      message: `${cart.restaurantName} is currently closed and cannot accept orders.`,
+    };
+  }
+
+  // Final M5 diet + allergen safety gate
+  for (const item of cart.items) {
+    const check = evaluateDishGuardrails(user, {
+      diet: item.diet,
+      jainFriendly: item.jainFriendly,
+      allergens: item.allergens,
+      name: item.dishName,
+      description: '',
+    });
+    if (!check.allowed) {
+      return {
+        error: check.code,
+        message: check.reason,
+      };
+    }
+  }
+
+  // M5 High-value (> ₹2,000) double confirmation enforcement
+  if ((cart.requiresHighValueConfirmation || tokenRow.requires_high_value_confirm === 1) && !input.confirmHighValue) {
+    return {
+      error: 'HIGH_VALUE_CONFIRMATION_REQUIRED',
+      message: `Order total is ₹${cart.total} (above ₹2,000). Explicit second confirmation is required (pass confirm_high_value: true after the user confirms again).`,
+      total: cart.total,
+      requires_high_value_confirmation: true,
+    };
+  }
+
+  const orderId = `ORD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+  const orderItems = cart.items.map((i) => ({
+    dishId: i.dishId,
+    dishName: i.dishName,
+    quantity: i.quantity,
+    price: i.price,
+    diet: i.diet,
+    spiceLevel: i.spiceLevel,
+    notes: i.notes,
+  }));
+
+  dbRun('UPDATE confirmation_tokens SET used = 1 WHERE id = ?', [confirmationId]);
+  dbRun(
+    `INSERT INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'PLACED', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      orderId,
+      user.id,
+      cart.restaurantId!,
+      cart.restaurantName!,
+      JSON.stringify(orderItems),
+      cart.subtotal,
+      cart.deliveryFee,
+      cart.taxes,
+      cart.total,
+      `${user.address}, ${user.city}`,
+      user.city,
+      cart.etaMinutes ?? 28,
+      confirmationId,
+      cart.requiresHighValueConfirmation ? 1 : 0,
+      now,
+      now,
+    ]
+  );
+  dbRun(
+    'INSERT INTO order_events (id, order_id, status, message, timestamp) VALUES (?, ?, ?, ?, ?)',
+    [`evt_${crypto.randomUUID().slice(0, 8)}`, orderId, 'PLACED', 'Order placed and sent to the restaurant!', now]
+  );
+  dbRun('DELETE FROM cart_items WHERE user_id = ?', [user.id]);
+
+  // Start automated order status lifecycle simulator (PLACED -> ACCEPTED -> PREPARING -> OUT_FOR_DELIVERY -> DELIVERED)
+  startOrderSimulation(orderId, user.id);
+
+  return {
+    order_id: orderId,
+    status: 'PLACED',
+    restaurant_name: cart.restaurantName,
+    total: cart.total,
+    eta_minutes: cart.etaMinutes ?? 28,
+    delivery_address: `${user.address}, ${user.city}`,
+    placed_at: now,
+    items: orderItems,
+    message: `Order ${orderId} placed! Live tracking is now active.`,
+  };
+}
+
+export function rowToOrder(row: Record<string, unknown>): OrderRecord {
+  const events = dbAll<{ status: OrderStatus; message: string; timestamp: string }>(
+    'SELECT status, message, timestamp FROM order_events WHERE order_id = ? ORDER BY timestamp ASC',
+    [String(row.id)]
+  );
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    restaurantId: String(row.restaurant_id),
+    restaurantName: String(row.restaurant_name),
+    status: String(row.status) as OrderStatus,
+    items: JSON.parse(String(row.items_json || '[]')),
+    subtotal: Number(row.subtotal),
+    deliveryFee: Number(row.delivery_fee),
+    taxes: Number(row.taxes),
+    total: Number(row.total),
+    deliveryAddress: String(row.delivery_address),
+    city: String(row.city),
+    etaMinutes: Number(row.eta_minutes),
+    confirmationId: String(row.confirmation_id),
+    highValueConfirmed: Number(row.high_value_confirmed) === 1,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+    events,
+  };
+}
+
+export function getOrderForUser(user: UserProfile, orderId?: string): OrderRecord | null {
+  const row = orderId
+    ? dbGet('SELECT * FROM orders WHERE id = ? AND user_id = ?', [orderId, user.id])
+    : dbGet('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 1', [user.id]);
+  return row ? rowToOrder(row) : null;
+}
+
+export function listOrdersForUser(user: UserProfile): OrderRecord[] {
+  const rows = dbAll('SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC LIMIT 30', [user.id]);
+  return rows.map(rowToOrder);
+}
+
+/**
+ * MCP Tool 7: track_order
+ */
+export function trackOrder(user: UserProfile, orderId?: string) {
+  const order = getOrderForUser(user, orderId);
+  if (!order) {
+    return { error: 'ORDER_NOT_FOUND', message: orderId ? `Order ${orderId} not found for this user.` : 'No orders found yet.' };
+  }
+  return {
+    order_id: order.id,
+    restaurant_name: order.restaurantName,
+    status: order.status,
+    total: order.total,
+    eta_minutes: order.status === 'DELIVERED' ? 0 : order.etaMinutes,
+    delivery_address: order.deliveryAddress,
+    items: order.items,
+    timeline: order.events,
+    updated_at: order.updatedAt,
+  };
+}
+
+/**
+ * MCP Tool 8: cancel_order
+ */
+export function cancelOrder(user: UserProfile, orderId?: string, reason?: string) {
+  const order = getOrderForUser(user, orderId);
+  if (!order) {
+    return { error: 'ORDER_NOT_FOUND', message: orderId ? `Order ${orderId} not found.` : 'No active order found to cancel.' };
+  }
+  if (order.status === 'DELIVERED') {
+    return { error: 'CANNOT_CANCEL_DELIVERED', message: `Order ${order.id} has already been delivered and cannot be cancelled.` };
+  }
+  if (order.status === 'CANCELLED') {
+    return { error: 'ALREADY_CANCELLED', message: `Order ${order.id} is already cancelled.` };
+  }
+
+  stopOrderSimulation(order.id);
+  const now = new Date().toISOString();
+  const msg = reason ? `Order cancelled: ${reason}` : 'Order cancelled by user.';
+  dbRun("UPDATE orders SET status = 'CANCELLED', updated_at = ? WHERE id = ?", [now, order.id]);
+  dbRun('INSERT INTO order_events (id, order_id, status, message, timestamp) VALUES (?, ?, ?, ?, ?)', [
+    `evt_${crypto.randomUUID().slice(0, 8)}`,
+    order.id,
+    'CANCELLED',
+    msg,
+    now,
+  ]);
+
+  return {
+    order_id: order.id,
+    status: 'CANCELLED',
+    restaurant_name: order.restaurantName,
+    refund_amount: order.total,
+    message: `Order ${order.id} cancelled. Refund of ₹${order.total} initiated.`,
+    cancelled_at: now,
+  };
+}

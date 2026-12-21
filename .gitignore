@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-server/
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Runtime DB (re-generated cleanly via npm run seed or on startup)
+data/twiggy.db
+data/twiggy.db-journal
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
