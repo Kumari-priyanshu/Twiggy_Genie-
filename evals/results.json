@@ -4,7 +4,7 @@
   "model": "twiggy-deterministic-nlu-v1",
   "summary": {
     "totalIntents": 30,
-    "passed": 30,
+    "passed": 30, 
     "taskSuccessRate": 100,
     "constraintViolations": 0,
     "allergenViolations": 0,
