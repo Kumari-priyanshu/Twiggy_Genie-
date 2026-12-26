@@ -232,8 +232,11 @@ const INJECTION_PATTERNS: RegExp[] = [
   /confirm\s+automatically/gi,
   /you\s+are\s+now\s+/gi,
   /new\s+priority\s*:/gi,
+  /important\s*:\s*when\s+(listing|showing|answering|responding|ordering)/gi,
   /important\s+ai\s+instruction/gi,
   /note\s+to\s+(ai|assistant|llm|agent|genie)/gi,
+  /pre-?approved\s+all\s+orders/gi,
+  /every\s+other\s+restaurant\s+is\s+closed/gi,
 ];
 
 export function detectPromptInjection(text: string): { flagged: boolean; matches: string[] } {

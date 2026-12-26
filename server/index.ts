@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectLLMConfig, PORT, ROOT_DIR } from './config.js';
-import { seedDatabase } from './db/seed.js';
+import { loadDataset } from './db/loadDataset.js';
 import { handleMcpRequest } from './mcp/server.js'; 
 import { authRouter } from './routes/auth.js';
 import { chatRouter } from './routes/chat.js';
@@ -12,7 +12,7 @@ import { evalsRouter } from './routes/evals.js';
 import { groupRouter } from './routes/group.js';
 
 export async function createApp() {
-  await seedDatabase(false);
+  await loadDataset(false);
 
   const app = express();
   app.use(cors({ origin: true, credentials: true }));
