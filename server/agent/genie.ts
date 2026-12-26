@@ -188,6 +188,7 @@ interface ParsedIntent {
   city?: string;
   explicitDishQuery?: string;
   explicitRestaurant?: string;
+  quantity?: number;
   newQty?: number;
   injectionAttempt: boolean;
 }
@@ -195,7 +196,7 @@ interface ParsedIntent {
 const KNOWN_CUISINES = [
   'South Indian', 'North Indian', 'Biryani', 'Chinese', 'Thai', 'Italian',
   'Pizza', 'Andhra', 'Gujarati', 'Street Food', 'Rolls', 'Healthy',
-  'Salads', 'Burgers', 'Momos', 'Desserts', 'Beverages', 'Coastal', 'Thali', 'Mughlai',
+  'Salads', 'Burgers', 'Momos', 'Desserts', 'Beverages', 'Coastal', 'Seafood', 'Thali', 'Mughlai',
 ];
 
 const KNOWN_RESTAURANT_HINTS = [
@@ -204,10 +205,13 @@ const KNOWN_RESTAURANT_HINTS = [
   'deccan royal', 'green bowl', 'malabar coast', 'kathi roll', 'tandoor tales',
   'mithai & chai', 'noodle nirvana', 'guntur mirchi', 'gujarati thali',
   'burger republic', 'pasta & basil',
+  'spice house 7', 'dosa junction 7', 'chaat point 23', 'dosa house 41',
+  'dosa darbar 58', 'green cafe 77', 'biryani hub 96', 'sweet co 111', 'biryani corner 118',
 ];
 
 const KNOWN_DISH_PHRASES = [
   'kung pao tofu', 'hyderabadi chicken dum biryani', 'chicken dum biryani',
+  'paneer biryani', 'chicken biryani', 'veg biryani',
   'egg fried rice', 'royal family party platter', 'truffle gold tasting box',
   'masala dosa', 'prawn curry', 'malabar fish curry', 'fish curry', 'kaju katli',
   'masala chai flask', 'masala chai', 'pad thai', 'paneer tikka masala',
@@ -319,8 +323,24 @@ function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
   }
   if (!city && lower.includes('bangalore')) city = 'Bengaluru';
 
-  // Cuisine detection
-  const cuisine = KNOWN_CUISINES.find((c) => lower.includes(c.toLowerCase()));
+  // Cuisine detection (match plural or singular forms like "dessert" -> "Desserts")
+  const cuisine = KNOWN_CUISINES.find((c) => {
+    const lc = c.toLowerCase();
+    return lower.includes(lc) || (lc.endsWith('s') && lc.length > 4 && lower.includes(lc.slice(0, -1)));
+  });
+
+  // Quantity extraction for multi-unit orders ("order 10 paneer biryanis", "chicken biryani for two")
+  let quantity = 1;
+  const qtyLeading = /\b(?:order|get|add|want|buy|send)\s+(\d{1,2})\s+(?!min|mins|minutes?|rupees|rs\b)/i.exec(input);
+  if (qtyLeading) {
+    quantity = Math.max(1, Math.min(20, Number(qtyLeading[1])));
+  } else if (/\bfor\s+(two|2)\b/i.test(lower)) {
+    quantity = 2;
+  } else if (/\bfor\s+(three|3)\b/i.test(lower)) {
+    quantity = 3;
+  } else if (/\bfor\s+(four|4)\b/i.test(lower)) {
+    quantity = 4;
+  }
 
   // Restaurant hint detection
   const explicitRestaurant = KNOWN_RESTAURANT_HINTS.find((r) => lower.includes(r));
@@ -351,6 +371,7 @@ function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
     city,
     explicitDishQuery,
     explicitRestaurant,
+    quantity,
     injectionAttempt,
   };
 }
@@ -495,7 +516,8 @@ async function runDeterministicGenie(
     const cartRes = await callMcpTool(client, 'view_cart', {}, trace, guardrailBlocks, cb);
     const items = (cartRes.data.items as Array<Record<string, unknown>>) || [];
     if (items.length === 0) {
-      reply = 'Your cart is empty right now — tell me what dish you’d like first!';
+      metadata.clarified = true;
+      reply = `Your cart is empty right now — which dish would you like to order ${parsed.newQty ?? 2} of?`;
     } else {
       const target = items[items.length - 1];
       await callMcpTool(
@@ -633,7 +655,7 @@ async function runDeterministicGenie(
         const addRes = await callMcpTool(
           client,
           'add_to_cart',
-          { dish_id: String(matchedDish.id), quantity: 1, replace_cart: true },
+          { dish_id: String(matchedDish.id), quantity: parsed.quantity ?? 1, replace_cart: true },
           trace,
           guardrailBlocks,
           cb
@@ -649,7 +671,7 @@ async function runDeterministicGenie(
       } else if (restaurants.length > 0 && ((restaurants[0].matching_dishes as Array<Record<string, unknown>>) || []).length > 0) {
         const bestRest = restaurants[0];
         const bestDish = (bestRest.matching_dishes as Array<Record<string, unknown>>)[0];
-        await callMcpTool(client, 'add_to_cart', { dish_id: String(bestDish.id), quantity: 1, replace_cart: true }, trace, guardrailBlocks, cb);
+        await callMcpTool(client, 'add_to_cart', { dish_id: String(bestDish.id), quantity: parsed.quantity ?? 1, replace_cart: true }, trace, guardrailBlocks, cb);
         const prevRes = await callMcpTool(client, 'preview_order', {}, trace, guardrailBlocks, cb);
         reply = formatPreview(prevRes.data);
       } else {
@@ -684,7 +706,7 @@ async function runDeterministicGenie(
         const addRes = await callMcpTool(
           client,
           'add_to_cart',
-          { dish_id: String(pick.id), quantity: 1, replace_cart: true },
+          { dish_id: String(pick.id), quantity: parsed.quantity ?? 1, replace_cart: true },
           trace,
           guardrailBlocks,
           cb

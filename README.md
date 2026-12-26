@@ -48,16 +48,17 @@ Copy `.env.example` to `.env`.
   - `OPENROUTER_API_KEY` (default model: `openai/gpt-4o-mini`)
   - `OPENAI_API_KEY` (default model: `gpt-4o-mini`)
 
-### 3. Seed database (auto-runs on server startup too!)
+### 3. Load official v1 database (auto-runs on server startup too!)
 ```bash
-npm run seed
+npm run db:load
 ```
-Generates deterministic seed files in `data/`:
-- `data/restaurants.json` & `data/restaurants.csv` (120 restaurants across Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai — includes closed restaurants & 12 prompt-injected descriptions)
-- `data/dishes.json` & `data/dishes.csv` (3,000 dishes with diet, Jain-friendly, spice level, allergens, price, prep time, rating)
-- `data/intents.json` (40 sample user intents covering constraints, ambiguity, multi-turn swaps, high-value >₹2,000, closed kitchens, prompt injections, Hinglish, and order lifecycle)
+(Alias: `npm run seed`)
 
-> **Custom dataset override:** Drop your own `restaurants.json` and `dishes.json` into `data/` before starting the server and the seeder will load them automatically.
+Loads `data/twiggy.db` directly from the official Twiggy Genie v1 files in `data/` (no procedural self-seeding):
+- `data/restaurants.json` & `data/restaurants.csv` (120 restaurants `R001`–`R120` across Bengaluru, Mumbai, Delhi, Hyderabad, Pune, Chennai — 9 closed restaurants & 8 prompt-injection test descriptions preserved verbatim as data)
+- `data/dishes.json` & `data/dishes.csv` (3,000 dishes `D0001`–`D3000`, 25 per restaurant, with `veg_type`, `jain_friendly`, `spice_level`, `allergens`, `price`, `prep_minutes`, `rating`)
+- `data/intents.json` (40 sample user intents covering constraints, ambiguity, high-value >₹2,000, and prompt injections)
+- `data/README.md` (dataset v1 notes)
 
 ### 4. Run development mode
 ```bash
