@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { ORDER_SIM_STEP_MS } from '../config.js';
-import { dbGet, dbRun } from '../db/database.js';
+import { dbRun, withTransaction } from '../db/database.js';
 import type { OrderStatus } from './types.js';
 
 export const orderEvents = new EventEmitter();
@@ -31,33 +31,47 @@ export function startOrderSimulation(orderId: string, userId: string) {
   LIFECYCLE.forEach((step, idx) => {
     const delay = ORDER_SIM_STEP_MS * (idx + 1);
     const timer = setTimeout(() => {
-      try {
-        const current = dbGet<{ status: OrderStatus }>('SELECT status FROM orders WHERE id = ?', [orderId]);
-        if (!current || current.status === 'CANCELLED' || current.status === 'DELIVERED') {
-          stopOrderSimulation(orderId);
-          return;
+      void (async () => {
+        try {
+          const now = new Date().toISOString();
+          const advanced = await withTransaction(async (client) => {
+            const updated = await dbRun(
+              `UPDATE orders
+               SET status = $1, updated_at = $2
+               WHERE id = $3 AND status NOT IN ('CANCELLED', 'DELIVERED')`,
+              [step.status, now, orderId],
+              client
+            );
+            if (updated === 0) return false;
+            await dbRun(
+              'INSERT INTO order_events (id, order_id, status, message, timestamp) VALUES ($1, $2, $3, $4, $5)',
+              [`evt_${crypto.randomUUID().slice(0, 8)}`, orderId, step.status, step.message, now],
+              client
+            );
+            return true;
+          });
+
+          if (!advanced) {
+            stopOrderSimulation(orderId);
+            return;
+          }
+
+          const payload = {
+            orderId,
+            userId,
+            status: step.status,
+            message: step.message,
+            timestamp: now,
+          };
+          orderEvents.emit(`order:${orderId}`, payload);
+          orderEvents.emit(`user:${userId}`, payload);
+          if (step.status === 'DELIVERED') {
+            stopOrderSimulation(orderId);
+          }
+        } catch (err) {
+          console.error(`[Simulator] Error advancing ${orderId}:`, err);
         }
-        const now = new Date().toISOString();
-        dbRun('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?', [step.status, now, orderId]);
-        dbRun(
-          'INSERT INTO order_events (id, order_id, status, message, timestamp) VALUES (?, ?, ?, ?, ?)',
-          [`evt_${crypto.randomUUID().slice(0, 8)}`, orderId, step.status, step.message, now]
-        );
-        const payload = {
-          orderId,
-          userId,
-          status: step.status,
-          message: step.message,
-          timestamp: now,
-        };
-        orderEvents.emit(`order:${orderId}`, payload);
-        orderEvents.emit(`user:${userId}`, payload);
-        if (step.status === 'DELIVERED') {
-          stopOrderSimulation(orderId);
-        }
-      } catch (err) {
-        console.error(`[Simulator] Error advancing ${orderId}:`, err);
-      }
+      })();
     }, delay);
     if (timer.unref) timer.unref();
     timers.push(timer);

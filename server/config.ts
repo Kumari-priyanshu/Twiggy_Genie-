@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,11 +8,12 @@ dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(ROOT_DIR, 'data');
-export const DB_PATH = path.join(DATA_DIR, 'twiggy.db');
+export const DATABASE_URL = process.env.DATABASE_URL || '';
 
 export const PORT = Number(process.env.PORT || 3001);
 export const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`;
-export const JWT_SECRET = process.env.JWT_SECRET || 'twiggy-genie-dev-secret-change-in-prod-2026';
+export const JWT_SECRET = process.env.JWT_SECRET ||
+  (process.env.NODE_ENV === 'production' ? crypto.randomBytes(32).toString('hex') : 'twiggy-genie-dev-secret');
 export const ORDER_SIM_STEP_MS = Number(process.env.ORDER_SIM_STEP_MS || 6000);
 export const CONFIRMATION_TTL_SEC = Number(process.env.CONFIRMATION_TTL_SEC || 300);
 export const HIGH_VALUE_THRESHOLD = Number(process.env.HIGH_VALUE_THRESHOLD || 2000);
@@ -30,7 +32,7 @@ export function detectLLMConfig(): LLMConfig {
     return {
       provider: 'gemini',
       apiKey: process.env.GEMINI_API_KEY,
-      model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
     };
   }
@@ -38,7 +40,7 @@ export function detectLLMConfig(): LLMConfig {
     return {
       provider: 'groq',
       apiKey: process.env.GROQ_API_KEY,
-      model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+      model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
       baseUrl: 'https://api.groq.com/openai/v1',
     };
   }

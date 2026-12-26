@@ -6,9 +6,9 @@ export interface PreferenceMemory {
   summaryLine: string | null;
 }
 
-export function getUserPreferenceMemory(userId: string): PreferenceMemory {
-  const rows = dbAll<{ restaurant_id: string; restaurant_name: string; items_json: string }>(
-    `SELECT restaurant_id, restaurant_name, items_json FROM orders WHERE user_id = ? AND status != 'CANCELLED' ORDER BY created_at DESC LIMIT 20`,
+export async function getUserPreferenceMemory(userId: string): Promise<PreferenceMemory> {
+  const rows = await dbAll<{ restaurant_id: string; restaurant_name: string; items_json: string }>(
+    `SELECT restaurant_id, restaurant_name, items_json FROM orders WHERE user_id = $1 AND status != 'CANCELLED' ORDER BY created_at DESC LIMIT 20`,
     [userId]
   );
 
@@ -63,9 +63,9 @@ export interface ContextualSuggestion {
   reason: string;
 }
 
-export function getContextualSuggestions(userId: string, city: string, diet: string, budget: number): ContextualSuggestion[] {
+export async function getContextualSuggestions(userId: string, city: string, diet: string, budget: number): Promise<ContextualSuggestion[]> {
   const hour = new Date().getHours();
-  const memory = getUserPreferenceMemory(userId);
+  const memory = await getUserPreferenceMemory(userId);
   const suggestions: ContextualSuggestion[] = [];
 
   if (memory.favoriteDishes.length > 0) {

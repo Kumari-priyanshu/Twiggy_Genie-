@@ -1,89 +1,172 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import initSqlJs, { type Database, type SqlValue } from 'sql.js';
-import { fileURLToPath } from 'node:url'; 
-import { DATA_DIR, DB_PATH } from '../config.js';
+import { fileURLToPath } from 'node:url';
+import { Pool, type PoolClient, type PoolConfig, type QueryResultRow } from 'pg';
+import { DATABASE_URL } from '../config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let dbInstance: Database | null = null;
-let saveTimer: NodeJS.Timeout | null = null;
 
-function ensureDataDir() {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-}
+export type SqlValue = string | number | boolean | null | Date | Buffer | string[] | number[];
+export type DbClient = Pick<PoolClient, 'query'>;
 
-export async function getDb(): Promise<Database> {
-  if (dbInstance) return dbInstance;
-  ensureDataDir();
+let pool: Pool | null = null;
+let initPromise: Promise<Pool> | null = null;
 
-  const SQL = await initSqlJs();
-  if (fs.existsSync(DB_PATH)) {
-    const fileBuffer = fs.readFileSync(DB_PATH);
-    dbInstance = new SQL.Database(fileBuffer);
-  } else {
-    dbInstance = new SQL.Database();
+function resolveSslOption(connectionString: string): PoolConfig['ssl'] {
+  const envSsl = (process.env.DATABASE_SSL || '').trim().toLowerCase();
+  if (envSsl === 'true' || envSsl === '1') return { rejectUnauthorized: false };
+  if (envSsl === 'false' || envSsl === '0') return false;
+
+  const pgSslMode = (process.env.PGSSLMODE || '').trim().toLowerCase();
+  if (pgSslMode === 'disable') return false;
+  if (pgSslMode === 'require' || pgSslMode === 'verify-ca' || pgSslMode === 'verify-full') {
+    return { rejectUnauthorized: false };
   }
 
-  dbInstance.run('PRAGMA foreign_keys = ON;');
-  const schemaPath = path.join(__dirname, 'schema.sql');
-  const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-  dbInstance.exec(schemaSql);
-  persistDbNow();
-  return dbInstance;
-}
-
-export function persistDbNow() {
-  if (!dbInstance) return;
-  ensureDataDir();
-  const data = dbInstance.export();
-  const tmpPath = `${DB_PATH}.tmp`;
-  fs.writeFileSync(tmpPath, Buffer.from(data));
-  fs.renameSync(tmpPath, DB_PATH);
-}
-
-export function schedulePersist() {
-  if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    persistDbNow();
-  }, 50);
-}
-
-export function dbAll<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): T[] {
-  if (!dbInstance) throw new Error('Database not initialized. Call getDb() first.');
-  const stmt = dbInstance.prepare(sql);
+  let parsed: URL;
   try {
-    stmt.bind(params);
-    const rows: T[] = [];
-    while (stmt.step()) {
-      rows.push(stmt.getAsObject() as T);
-    }
-    return rows;
-  } finally {
-    stmt.free();
+    parsed = new URL(connectionString);
+  } catch {
+    throw new Error('DATABASE_URL is not a valid PostgreSQL connection URL.');
+  }
+
+  const sslModeParam = (parsed.searchParams.get('sslmode') || '').trim().toLowerCase();
+  if (sslModeParam === 'disable') return false;
+  if (sslModeParam === 'require' || sslModeParam === 'verify-ca' || sslModeParam === 'verify-full') {
+    return { rejectUnauthorized: false };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
+  if (
+    host.endsWith('.render.com') ||
+    host.endsWith('.amazonaws.com') ||
+    host.endsWith('.neon.tech') ||
+    host.endsWith('.supabase.co')
+  ) {
+    return { rejectUnauthorized: false };
+  }
+
+  // Render internal PostgreSQL hostnames (e.g. dpg-xxxx-a) run over the private network without SSL by default.
+  return false;
+}
+
+function getConnectionString(): string {
+  const url = (process.env.DATABASE_URL || DATABASE_URL || '').trim();
+  if (!url) {
+    throw new Error(
+      'Missing DATABASE_URL environment variable. Set DATABASE_URL to your PostgreSQL connection string (e.g. postgresql://user:pass@localhost:5432/twiggy_genie).'
+    );
+  }
+  return url;
+}
+
+export function getPool(): Pool {
+  if (!pool) {
+    throw new Error('Database not initialized. Call getDb() first.');
+  }
+  return pool;
+}
+
+export async function getDb(): Promise<Pool> {
+  if (pool && initPromise) {
+    await initPromise;
+    return pool;
+  }
+  if (!initPromise) {
+    initPromise = (async () => {
+      const connectionString = getConnectionString();
+      const createdPool = new Pool({
+        connectionString,
+        ssl: resolveSslOption(connectionString),
+        max: Number(process.env.PG_POOL_MAX || 10),
+        idleTimeoutMillis: 30_000,
+        connectionTimeoutMillis: 25_000,
+      });
+
+      createdPool.on('error', (err) => {
+        console.error('[PostgreSQL] Unexpected idle client error:', err.message);
+      });
+
+      try {
+        await createdPool.query('SELECT 1');
+        const schemaPath = path.join(__dirname, 'schema.sql');
+        const schemaSql = fs.readFileSync(schemaPath, 'utf8');
+        await createdPool.query(schemaSql);
+      } catch (err) {
+        await createdPool.end().catch(() => {});
+        initPromise = null;
+        throw err;
+      }
+
+      pool = createdPool;
+      return createdPool;
+    })();
+  }
+  return initPromise;
+}
+
+export async function closeDb(): Promise<void> {
+  if (pool) {
+    const closing = pool;
+    pool = null;
+    initPromise = null;
+    await closing.end();
   }
 }
 
-export function dbGet<T = Record<string, unknown>>(sql: string, params: SqlValue[] = []): T | undefined {
-  const rows = dbAll<T>(sql, params);
+export async function checkDbHealth(): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const p = await getDb();
+    await p.query('SELECT 1');
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export async function dbAll<T extends QueryResultRow = Record<string, unknown>>(
+  sql: string,
+  params: SqlValue[] = [],
+  client?: DbClient
+): Promise<T[]> {
+  const executor = client ?? getPool();
+  const result = await executor.query<T>(sql, params);
+  return result.rows;
+}
+
+export async function dbGet<T extends QueryResultRow = Record<string, unknown>>(
+  sql: string,
+  params: SqlValue[] = [],
+  client?: DbClient
+): Promise<T | undefined> {
+  const rows = await dbAll<T>(sql, params, client);
   return rows[0];
 }
 
-export function dbRun(sql: string, params: SqlValue[] = []): void {
-  if (!dbInstance) throw new Error('Database not initialized. Call getDb() first.');
-  const stmt = dbInstance.prepare(sql);
-  try {
-    stmt.run(params);
-  } finally {
-    stmt.free();
-  }
-  schedulePersist();
+export async function dbRun(sql: string, params: SqlValue[] = [], client?: DbClient): Promise<number> {
+  const executor = client ?? getPool();
+  const result = await executor.query(sql, params);
+  return result.rowCount ?? 0;
 }
 
-export function dbExec(sql: string): void {
-  if (!dbInstance) throw new Error('Database not initialized. Call getDb() first.');
-  dbInstance.exec(sql);
-  schedulePersist();
+export async function dbExec(sql: string, client?: DbClient): Promise<void> {
+  const executor = client ?? getPool();
+  await executor.query(sql);
+}
+
+export async function withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const p = await getDb();
+  const client = await p.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
 }

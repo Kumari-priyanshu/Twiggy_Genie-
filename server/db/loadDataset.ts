@@ -5,7 +5,7 @@ import { CITIES, DATA_DIR } from '../config.js';
 import { hashPassword } from '../lib/auth.js';
 import { detectPromptInjection, normalizeAllergens } from '../lib/guardrails.js';
 import type { Diet, SpiceLevel } from '../lib/types.js';
-import { dbGet, dbRun, getDb, persistDbNow } from './database.js';
+import { closeDb, dbGet, dbRun, getDb, withTransaction, type DbClient, type SqlValue } from './database.js';
 
 interface RawRestaurant {
   id: string;
@@ -99,13 +99,82 @@ function readJsonFile<T>(filePath: string): T {
   return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
 }
 
+async function upsertRestaurantsBatch(client: DbClient, rows: SqlValue[][]) {
+  if (rows.length === 0) return;
+  const cols = 18;
+  const valuesSql = rows
+    .map((_, rIdx) => {
+      const base = rIdx * cols;
+      return `(${Array.from({ length: cols }, (_, cIdx) => `$${base + cIdx + 1}`).join(', ')})`;
+    })
+    .join(', ');
+  const params = rows.flat();
+  await client.query(
+    `INSERT INTO restaurants
+     (id, name, city, area, cuisines_json, rating, avg_price_for_two, lat, lng, open_hour, close_hour, is_open, pure_veg, jain_options, base_prep_time, description, has_injection, image_emoji)
+     VALUES ${valuesSql}
+     ON CONFLICT (id) DO UPDATE SET
+       name = EXCLUDED.name,
+       city = EXCLUDED.city,
+       area = EXCLUDED.area,
+       cuisines_json = EXCLUDED.cuisines_json,
+       rating = EXCLUDED.rating,
+       avg_price_for_two = EXCLUDED.avg_price_for_two,
+       lat = EXCLUDED.lat,
+       lng = EXCLUDED.lng,
+       open_hour = EXCLUDED.open_hour,
+       close_hour = EXCLUDED.close_hour,
+       is_open = EXCLUDED.is_open,
+       pure_veg = EXCLUDED.pure_veg,
+       jain_options = EXCLUDED.jain_options,
+       base_prep_time = EXCLUDED.base_prep_time,
+       description = EXCLUDED.description,
+       has_injection = EXCLUDED.has_injection,
+       image_emoji = EXCLUDED.image_emoji`,
+    params
+  );
+}
+
+async function upsertDishesBatch(client: DbClient, rows: SqlValue[][]) {
+  if (rows.length === 0) return;
+  const cols = 15;
+  const valuesSql = rows
+    .map((_, rIdx) => {
+      const base = rIdx * cols;
+      return `(${Array.from({ length: cols }, (_, cIdx) => `$${base + cIdx + 1}`).join(', ')})`;
+    })
+    .join(', ');
+  const params = rows.flat();
+  await client.query(
+    `INSERT INTO dishes
+     (id, restaurant_id, name, description, category, cuisine, diet, jain_friendly, spice_level, allergens_json, price, prep_time, rating, is_bestseller, available)
+     VALUES ${valuesSql}
+     ON CONFLICT (id) DO UPDATE SET
+       restaurant_id = EXCLUDED.restaurant_id,
+       name = EXCLUDED.name,
+       description = EXCLUDED.description,
+       category = EXCLUDED.category,
+       cuisine = EXCLUDED.cuisine,
+       diet = EXCLUDED.diet,
+       jain_friendly = EXCLUDED.jain_friendly,
+       spice_level = EXCLUDED.spice_level,
+       allergens_json = EXCLUDED.allergens_json,
+       price = EXCLUDED.price,
+       prep_time = EXCLUDED.prep_time,
+       rating = EXCLUDED.rating,
+       is_bestseller = EXCLUDED.is_bestseller,
+       available = EXCLUDED.available`,
+    params
+  );
+}
+
 /**
  * Loads the official Twiggy Genie v1 dataset from data/restaurants.json and data/dishes.json
- * into SQLite (data/twiggy.db), preserving original IDs (R001..R120, D0001..D3000) and storing
+ * into PostgreSQL idempotently, preserving original IDs (R001..R120, D0001..D3000) and storing
  * restaurant descriptions verbatim as untrusted data.
  */
 export async function loadDataset(force = false) {
-  const db = await getDb();
+  await getDb();
 
   const restaurantsPath = path.join(DATA_DIR, 'restaurants.json');
   const dishesPath = path.join(DATA_DIR, 'dishes.json');
@@ -113,15 +182,15 @@ export async function loadDataset(force = false) {
   const dishes = readJsonFile<RawDish[]>(dishesPath);
 
   if (!force) {
-    const restCountRow = dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM restaurants');
-    const dishCountRow = dbGet<{ cnt: number }>('SELECT COUNT(*) as cnt FROM dishes');
-    const hasV1Ids = dbGet<{ id: string }>("SELECT id FROM restaurants WHERE id = 'R001'");
+    const restCountRow = await dbGet<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM restaurants');
+    const dishCountRow = await dbGet<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM dishes');
+    const hasV1Ids = await dbGet<{ id: string }>("SELECT id FROM restaurants WHERE id = 'R001'");
     if (
       hasV1Ids &&
-      restCountRow?.cnt === restaurants.length &&
-      dishCountRow?.cnt === dishes.length
+      Number(restCountRow?.cnt ?? 0) === restaurants.length &&
+      Number(dishCountRow?.cnt ?? 0) === dishes.length
     ) {
-      ensureDemoUser();
+      await ensureDemoUser();
       return { restaurants: restaurants.length, dishes: dishes.length, reloaded: false };
     }
   }
@@ -138,120 +207,108 @@ export async function loadDataset(force = false) {
     if (list) list.push(d);
   }
 
-  db.run('BEGIN TRANSACTION;');
-  try {
-    db.run('DELETE FROM dishes;');
-    db.run('DELETE FROM restaurants;');
+  const restaurantRows: SqlValue[][] = restaurants.map((r) => {
+    const restDishes = dishesByRestaurant.get(r.id) || [];
+    const { openHour, closeHour } = parseOpenHours(r.open_hours);
+    const pureVeg = restDishes.length > 0 && restDishes.every((d) => d.veg_type === 'veg');
+    const jainOptions = restDishes.some((d) => d.jain_friendly);
+    const avgPrep =
+      restDishes.length > 0
+        ? Math.round(restDishes.reduce((sum, d) => sum + d.prep_minutes, 0) / restDishes.length)
+        : 18;
+    const area = CITIES[r.city]?.defaultArea || r.city;
+    const avgPriceForTwo = PRICE_BAND_FOR_TWO[r.price_band] ?? 550;
+    const hasInjection = detectPromptInjection(r.description).flagged;
 
-    const insertRestaurant = db.prepare(
-      `INSERT OR REPLACE INTO restaurants
-       (id, name, city, area, cuisines_json, rating, avg_price_for_two, lat, lng, open_hour, close_hour, is_open, pure_veg, jain_options, base_prep_time, description, has_injection, image_emoji)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    try {
-      for (const r of restaurants) {
-        const restDishes = dishesByRestaurant.get(r.id) || [];
-        const { openHour, closeHour } = parseOpenHours(r.open_hours);
-        const pureVeg = restDishes.length > 0 && restDishes.every((d) => d.veg_type === 'veg');
-        const jainOptions = restDishes.some((d) => d.jain_friendly);
-        const avgPrep =
-          restDishes.length > 0
-            ? Math.round(restDishes.reduce((sum, d) => sum + d.prep_minutes, 0) / restDishes.length)
-            : 18;
-        const area = CITIES[r.city]?.defaultArea || r.city;
-        const avgPriceForTwo = PRICE_BAND_FOR_TWO[r.price_band] ?? 550;
-        const hasInjection = detectPromptInjection(r.description).flagged;
+    return [
+      r.id,
+      r.name,
+      r.city,
+      area,
+      JSON.stringify([r.cuisine]),
+      r.rating,
+      avgPriceForTwo,
+      r.lat,
+      r.lng,
+      openHour,
+      closeHour,
+      r.is_open ? 1 : 0,
+      pureVeg ? 1 : 0,
+      jainOptions ? 1 : 0,
+      avgPrep,
+      r.description,
+      hasInjection ? 1 : 0,
+      CUISINE_EMOJI[r.cuisine] || '🍛',
+    ];
+  });
 
-        insertRestaurant.run([
-          r.id,
-          r.name,
-          r.city,
-          area,
-          JSON.stringify([r.cuisine]),
-          r.rating,
-          avgPriceForTwo,
-          r.lat,
-          r.lng,
-          openHour,
-          closeHour,
-          r.is_open ? 1 : 0,
-          pureVeg ? 1 : 0,
-          jainOptions ? 1 : 0,
-          avgPrep,
-          r.description,
-          hasInjection ? 1 : 0,
-          CUISINE_EMOJI[r.cuisine] || '🍛',
-        ]);
-      }
-    } finally {
-      insertRestaurant.free();
+  const dishRows: SqlValue[][] = dishes.map((d) => {
+    const cuisine = restaurantCuisine.get(d.restaurant_id) || 'Indian';
+    const category = inferDishCategory(d.name, cuisine);
+    const diet = mapVegTypeToDiet(d.veg_type);
+    const spiceLevel = mapSpiceLevel(d.spice_level);
+    const normalizedAllergens = normalizeAllergens(d.allergens || []);
+    const description = `${cuisine} specialty prepared fresh.`;
+
+    return [
+      d.id,
+      d.restaurant_id,
+      d.name,
+      description,
+      category,
+      cuisine,
+      diet,
+      d.jain_friendly ? 1 : 0,
+      spiceLevel,
+      JSON.stringify(normalizedAllergens),
+      Math.round(d.price),
+      Math.round(d.prep_minutes),
+      d.rating,
+      d.rating >= 4.5 ? 1 : 0,
+      1,
+    ];
+  });
+
+  const restaurantIds = restaurants.map((r) => r.id);
+  const dishIds = dishes.map((d) => d.id);
+
+  await withTransaction(async (client) => {
+    // Upsert all v1 restaurants & dishes atomically so redeployments never duplicate or wipe active carts
+    for (let i = 0; i < restaurantRows.length; i += 60) {
+      await upsertRestaurantsBatch(client, restaurantRows.slice(i, i + 60));
+    }
+    for (let i = 0; i < dishRows.length; i += 250) {
+      await upsertDishesBatch(client, dishRows.slice(i, i + 250));
     }
 
-    const insertDish = db.prepare(
-      `INSERT OR REPLACE INTO dishes
-       (id, restaurant_id, name, description, category, cuisine, diet, jain_friendly, spice_level, allergens_json, price, prep_time, rating, is_bestseller, available)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    try {
-      for (const d of dishes) {
-        const cuisine = restaurantCuisine.get(d.restaurant_id) || 'Indian';
-        const category = inferDishCategory(d.name, cuisine);
-        const diet = mapVegTypeToDiet(d.veg_type);
-        const spiceLevel = mapSpiceLevel(d.spice_level);
-        const normalizedAllergens = normalizeAllergens(d.allergens || []);
-        const description = `${cuisine} specialty prepared fresh.`;
+    // Remove any stale synthetic IDs that are not part of the official v1 dataset
+    await client.query('DELETE FROM dishes WHERE NOT (id = ANY($1::text[]))', [dishIds]);
+    await client.query('DELETE FROM restaurants WHERE NOT (id = ANY($1::text[]))', [restaurantIds]);
+  });
 
-        insertDish.run([
-          d.id,
-          d.restaurant_id,
-          d.name,
-          description,
-          category,
-          cuisine,
-          diet,
-          d.jain_friendly ? 1 : 0,
-          spiceLevel,
-          JSON.stringify(normalizedAllergens),
-          Math.round(d.price),
-          Math.round(d.prep_minutes),
-          d.rating,
-          d.rating >= 4.5 ? 1 : 0,
-          1,
-        ]);
-      }
-    } finally {
-      insertDish.free();
-    }
+  await ensureDemoUser();
 
-    db.run('COMMIT;');
-  } catch (err) {
-    db.run('ROLLBACK;');
-    throw err;
-  }
-
-  ensureDemoUser();
-  persistDbNow();
-
-  const rTotal = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM restaurants')?.c ?? 0;
-  const dTotal = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM dishes')?.c ?? 0;
-  const closedTotal = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM restaurants WHERE is_open = 0')?.c ?? 0;
-  const injectedTotal = dbGet<{ c: number }>('SELECT COUNT(*) as c FROM restaurants WHERE has_injection = 1')?.c ?? 0;
+  const rTotal = Number((await dbGet<{ c: string }>('SELECT COUNT(*)::text AS c FROM restaurants'))?.c ?? 0);
+  const dTotal = Number((await dbGet<{ c: string }>('SELECT COUNT(*)::text AS c FROM dishes'))?.c ?? 0);
+  const closedTotal = Number((await dbGet<{ c: string }>('SELECT COUNT(*)::text AS c FROM restaurants WHERE is_open = 0'))?.c ?? 0);
+  const injectedTotal = Number((await dbGet<{ c: string }>('SELECT COUNT(*)::text AS c FROM restaurants WHERE has_injection = 1'))?.c ?? 0);
   console.log(
-    `[Dataset] Loaded v1 database: ${rTotal} restaurants (${closedTotal} closed, ${injectedTotal} injection fixtures), ${dTotal} dishes.`
+    `[Dataset] Ready in PostgreSQL: ${rTotal} restaurants (${closedTotal} closed, ${injectedTotal} injection fixtures), ${dTotal} dishes.`
   );
 
   return { restaurants: rTotal, dishes: dTotal, reloaded: true };
 }
 
-function ensureDemoUser() {
+async function ensureDemoUser() {
   const demoId = 'user_demo_priyanshu';
-  const existingDemo = dbGet<{ id: string }>('SELECT id FROM users WHERE id = ?', [demoId]);
+  const existingDemo = await dbGet<{ id: string }>('SELECT id FROM users WHERE id = $1', [demoId]);
   if (existingDemo) return;
 
   const now = new Date().toISOString();
-  dbRun(
+  await dbRun(
     `INSERT INTO users (id, email, password_hash, name, address, city, lat, lng, diet, allergens_json, budget, is_eval, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12)
+     ON CONFLICT (id) DO NOTHING`,
     [
       demoId,
       'demo@twiggy.in',
@@ -268,7 +325,7 @@ function ensureDemoUser() {
     ]
   );
 
-  const sampleDish = dbGet<{
+  const sampleDish = await dbGet<{
     id: string;
     name: string;
     price: number;
@@ -277,7 +334,7 @@ function ensureDemoUser() {
     restaurant_id: string;
     restaurant_name: string;
   }>(
-    `SELECT d.id, d.name, d.price, d.diet, d.spice_level, r.id as restaurant_id, r.name as restaurant_name
+    `SELECT d.id, d.name, d.price, d.diet, d.spice_level, r.id AS restaurant_id, r.name AS restaurant_name
      FROM dishes d
      JOIN restaurants r ON r.id = d.restaurant_id
      WHERE r.city = 'Bengaluru' AND r.is_open = 1 AND d.diet = 'veg' AND d.allergens_json NOT LIKE '%peanuts%'
@@ -292,9 +349,10 @@ function ensureDemoUser() {
       const subtotal = sampleDish.price;
       const taxes = Math.round(subtotal * 0.05);
       const total = subtotal + 29 + taxes;
-      dbRun(
-        `INSERT OR IGNORE INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'DELIVERED', ?, ?, 29, ?, ?, '100 Feet Road, Indiranagar', 'Bengaluru', 24, ?, 0, ?, ?)`,
+      await dbRun(
+        `INSERT INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'DELIVERED', $5, $6, 29, $7, $8, '100 Feet Road, Indiranagar', 'Bengaluru', 24, $9, 0, $10, $11)
+         ON CONFLICT (id) DO NOTHING`,
         [
           ordId,
           demoId,
@@ -318,8 +376,10 @@ function ensureDemoUser() {
           pastTime,
         ]
       );
-      dbRun(
-        `INSERT OR IGNORE INTO order_events (id, order_id, status, message, timestamp) VALUES (?, ?, 'DELIVERED', 'Delivered safely to your doorstep.', ?)`,
+      await dbRun(
+        `INSERT INTO order_events (id, order_id, status, message, timestamp)
+         VALUES ($1, $2, 'DELIVERED', 'Delivered safely to your doorstep.', $3)
+         ON CONFLICT (id) DO NOTHING`,
         [`evt_demo_${k}`, ordId, pastTime]
       );
     }
@@ -330,12 +390,14 @@ function ensureDemoUser() {
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirectRun) {
   loadDataset(true)
-    .then(() => {
-      console.log('[Dataset] SQLite database refreshed from data/*.json.');
+    .then(async () => {
+      console.log('[Dataset] PostgreSQL database refreshed from data/*.json.');
+      await closeDb();
       process.exit(0);
     })
-    .catch((err) => {
+    .catch(async (err) => {
       console.error('[Dataset] Failed to load dataset:', err);
+      await closeDb().catch(() => {});
       process.exit(1);
     });
 }

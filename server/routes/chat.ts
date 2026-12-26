@@ -3,6 +3,7 @@ import { runGenieTurn } from '../agent/genie.js';
 import { detectLLMConfig } from '../config.js';
 import { dbAll, dbRun } from '../db/database.js';
 import { getContextualSuggestions, getUserPreferenceMemory } from '../lib/memory.js';
+import { clearChatAllergens } from '../lib/sessionAllergens.js';
 import { requireAuth, type AuthedRequest } from './auth.js';
 
 export const chatRouter = Router();
@@ -12,41 +13,56 @@ chatRouter.get('/chat/info', (_req, res) => {
   res.json({ provider: cfg.provider, model: cfg.model });
 });
 
-chatRouter.get('/chat/history', requireAuth, (req: AuthedRequest, res) => {
-  const rows = dbAll<{
-    id: string;
-    role: string;
-    content: string;
-    tool_trace_json: string | null;
-    metadata_json: string | null;
-    created_at: string;
-  }>('SELECT id, role, content, tool_trace_json, metadata_json, created_at FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC LIMIT 100', [
-    req.user!.id,
-  ]);
+chatRouter.get('/chat/history', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const rows = await dbAll<{
+      id: string;
+      role: string;
+      content: string;
+      tool_trace_json: string | null;
+      metadata_json: string | null;
+      created_at: string;
+    }>(
+      'SELECT id, role, content, tool_trace_json, metadata_json, created_at FROM chat_messages WHERE user_id = $1 ORDER BY created_at ASC LIMIT 100',
+      [req.user!.id]
+    );
 
-  res.json({
-    messages: rows.map((r) => ({
-      id: r.id,
-      role: r.role,
-      content: r.content,
-      toolTrace: r.tool_trace_json ? JSON.parse(r.tool_trace_json) : [],
-      metadata: r.metadata_json ? JSON.parse(r.metadata_json) : {},
-      createdAt: r.created_at,
-    })),
-  });
+    res.json({
+      messages: rows.map((r) => ({
+        id: r.id,
+        role: r.role,
+        content: r.content,
+        toolTrace: r.tool_trace_json ? JSON.parse(r.tool_trace_json) : [],
+        metadata: r.metadata_json ? JSON.parse(r.metadata_json) : {},
+        createdAt: r.created_at,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-chatRouter.delete('/chat/history', requireAuth, (req: AuthedRequest, res) => {
-  dbRun('DELETE FROM chat_messages WHERE user_id = ?', [req.user!.id]);
-  res.json({ ok: true });
+chatRouter.delete('/chat/history', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    await dbRun('DELETE FROM chat_messages WHERE user_id = $1', [req.user!.id]);
+    await clearChatAllergens(req.user!.id);
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
-chatRouter.get('/suggestions', requireAuth, (req: AuthedRequest, res) => {
-  const u = req.user!;
-  res.json({
-    suggestions: getContextualSuggestions(u.id, u.city, u.diet, u.budget),
-    memory: getUserPreferenceMemory(u.id),
-  });
+chatRouter.get('/suggestions', requireAuth, async (req: AuthedRequest, res, next) => {
+  try {
+    const u = req.user!;
+    const [suggestions, memory] = await Promise.all([
+      getContextualSuggestions(u.id, u.city, u.diet, u.budget),
+      getUserPreferenceMemory(u.id),
+    ]);
+    res.json({ suggestions, memory });
+  } catch (err) {
+    next(err);
+  }
 });
 
 /**

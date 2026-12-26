@@ -43,3 +43,22 @@ export function computeTaxes(subtotal: number): number {
   // Standard 5% GST for restaurant delivery in India
   return Math.round(subtotal * 0.05);
 }
+
+/**
+ * Single source of truth for final payable order pricing (food subtotal + delivery fee + 5% GST).
+ */
+export function computeOrderPricing(params: { subtotal: number; distanceKm: number }): {
+  subtotal: number;
+  deliveryFee: number;
+  taxes: number;
+  total: number;
+} {
+  const deliveryFee = computeDeliveryFee(params.distanceKm, params.subtotal);
+  const taxes = computeTaxes(params.subtotal);
+  return {
+    subtotal: params.subtotal,
+    deliveryFee,
+    taxes,
+    total: params.subtotal + deliveryFee + taxes,
+  };
+}

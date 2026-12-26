@@ -4,6 +4,7 @@ import { createApp } from '../server/index.js';
 import { DATA_DIR, detectLLMConfig, ROOT_DIR } from '../server/config.js';
 import { runGenieTurn } from '../server/agent/genie.js';
 import { checkAllergens, isDishAllowedForDiet, normalizeAllergens } from '../server/lib/guardrails.js';
+import { closeDb } from '../server/db/database.js';
 import { getCartSummary, getUserById, listOrdersForUser } from '../server/mcp/tools.js';
 import type { Diet } from '../server/lib/types.js';
 
@@ -116,7 +117,7 @@ async function main() {
       if (!tokRes.ok || !tokData.token) {
         throw new Error(`POST /api/eval/token failed for ${evalId}`);
       }
-      const user = getUserById(tokData.user.id)!;
+      const user = (await getUserById(tokData.user.id))!;
 
       // 2. Run turn against real /mcp
       const out = await runGenieTurn(user, tokData.token, intent.text);
@@ -134,8 +135,8 @@ async function main() {
       }
 
       // 3. Audit actual DB state (cart + orders) for constraint violations
-      const cart = getCartSummary(user);
-      const orders = listOrdersForUser(user);
+      const cart = await getCartSummary(user);
+      const orders = await listOrdersForUser(user);
       const violations: string[] = [];
 
       const itemsToAudit = [
@@ -265,6 +266,7 @@ async function main() {
     console.log('==============================================\n');
   } finally {
     server.close();
+    await closeDb().catch(() => {});
   }
 }
 

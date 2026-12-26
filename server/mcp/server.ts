@@ -20,7 +20,8 @@ import {
 function jsonResult(payload: unknown, isError = false) {
   return {
     content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
-    structuredContent: typeof payload === 'object' && payload !== null ? (payload as Record<string, unknown>) : { result: payload },
+    // Error payloads do not match the success schema, so they travel as text only.
+    ...(isError ? {} : { structuredContent: payload as Record<string, unknown> }),
     isError,
   };
 }
@@ -32,29 +33,34 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   });
 
   // 1. search_restaurants
-  server.tool(
+  server.registerTool(
     'search_restaurants',
-    'Search Twiggy restaurants and matching dishes filtered automatically by the authenticated user diet and allergens.',
     {
-      query: z.string().optional().describe('Keyword query (dish name, craving, restaurant, area)'),
-      city: z.string().optional().describe('City name (defaults to user profile city)'),
-      cuisine: z.string().optional().describe('Cuisine filter e.g. South Indian, North Indian, Biryani, Chinese, Pizza'),
-      diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']).optional().describe('Stricter diet override'),
-      max_price: z.number().positive().optional().describe('Max dish price in INR'),
-      min_rating: z.number().min(1).max(5).optional().describe('Minimum restaurant rating'),
-      max_eta: z.number().positive().optional().describe('Maximum delivery ETA in minutes (prep + travel)'),
-      spice_level: z.enum(['mild', 'medium', 'spicy', 'extra_spicy']).optional().describe('Desired spice level'),
-      exclude_allergens: z.array(z.string()).optional().describe('Additional allergens to exclude'),
-      include_closed: z.boolean().optional().describe('Include closed restaurants (default false)'),
-      limit: z.number().int().min(1).max(30).optional().describe('Max restaurants to return'),
+      description: 'Search Twiggy restaurants and matching dishes filtered automatically by the authenticated user diet and allergens.',
+      inputSchema: {
+        query: z.string().optional().describe('Keyword query (dish name, craving, restaurant, area)'),
+        city: z.string().optional().describe('City name (defaults to user profile city)'),
+        cuisine: z.string().optional().describe('Cuisine filter e.g. South Indian, North Indian, Biryani, Chinese, Pizza'),
+        diet: z.enum(['veg', 'jain', 'eggetarian', 'nonveg']).optional().describe('Stricter diet override'),
+        max_price: z.number().positive().optional().describe('Max food subtotal dish price in INR'),
+        max_total: z.number().positive().optional().describe('Max final payable total in INR (including subtotal, delivery fee, and 5% GST)'),
+        min_rating: z.number().min(1).max(5).optional().describe('Minimum restaurant rating'),
+        max_eta: z.number().positive().optional().describe('Maximum delivery ETA in minutes (prep + travel)'),
+        spice_level: z.enum(['mild', 'medium', 'spicy', 'extra_spicy']).optional().describe('Desired spice level'),
+        exclude_allergens: z.array(z.string()).optional().describe('Additional allergens to exclude'),
+        include_closed: z.boolean().optional().describe('Include closed restaurants (default false)'),
+        limit: z.number().int().min(1).max(30).optional().describe('Max restaurants to return'),
+      },
+      outputSchema: z.object({ city: z.string(), count: z.number(), restaurants: z.array(z.record(z.any())) }).passthrough(),
     },
     async (args) => {
-      const result = searchRestaurants(user, {
+      const result = await searchRestaurants(user, {
         query: args.query,
         city: args.city,
         cuisine: args.cuisine,
         diet: args.diet,
         maxPrice: args.max_price,
+        maxTotal: args.max_total,
         minRating: args.min_rating,
         maxEta: args.max_eta,
         spiceLevel: args.spice_level,
@@ -67,21 +73,26 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   );
 
   // 2. get_menu
-  server.tool(
+  server.registerTool(
     'get_menu',
-    'Get full menu of a restaurant with diet, Jain-friendly, spice level, allergen, ETA, and guardrail safety flags.',
     {
-      restaurant_id: z.string().describe('Restaurant ID from search_restaurants'),
-      only_safe: z.boolean().optional().describe('Only show dishes compliant with user diet and allergens'),
-      max_price: z.number().positive().optional().describe('Max dish price in INR'),
-      spice_level: z.enum(['mild', 'medium', 'spicy', 'extra_spicy']).optional(),
-      query: z.string().optional().describe('Search within menu'),
+      description: 'Get full menu of a restaurant with diet, Jain-friendly, spice level, allergen, ETA, and guardrail safety flags.',
+      inputSchema: {
+        restaurant_id: z.string().describe('Restaurant ID from search_restaurants'),
+        only_safe: z.boolean().optional().describe('Only show dishes compliant with user diet and allergens'),
+        max_price: z.number().positive().optional().describe('Max food subtotal dish price in INR'),
+        max_total: z.number().positive().optional().describe('Max final payable total in INR (including subtotal, delivery fee, and 5% GST)'),
+        spice_level: z.enum(['mild', 'medium', 'spicy', 'extra_spicy']).optional(),
+        query: z.string().optional().describe('Search within menu'),
+      },
+      outputSchema: z.object({ restaurant: z.record(z.any()).optional(), dishes: z.array(z.record(z.any())) }).passthrough(),
     },
     async (args) => {
-      const result = getMenu(user, {
+      const result = await getMenu(user, {
         restaurantId: args.restaurant_id,
         onlySafe: args.only_safe,
         maxPrice: args.max_price,
+        maxTotal: args.max_total,
         spiceLevel: args.spice_level,
         query: args.query,
       });
@@ -90,17 +101,20 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   );
 
   // 3. add_to_cart
-  server.tool(
+  server.registerTool(
     'add_to_cart',
-    'Add a dish to the authenticated user cart. Code-level guardrails strictly block allergens, diet violations, and closed restaurants.',
     {
-      dish_id: z.string().describe('Dish ID from get_menu or search_restaurants'),
-      quantity: z.number().int().min(1).max(20).optional().describe('Quantity to add (default 1)'),
-      notes: z.string().optional().describe('Optional kitchen instructions'),
-      replace_cart: z.boolean().optional().describe('Replace cart if it contains items from another restaurant'),
+      description: 'Add a dish to the authenticated user cart. Code-level guardrails strictly block allergens, diet violations, and closed restaurants.',
+      inputSchema: {
+        dish_id: z.string().describe('Dish ID from get_menu or search_restaurants'),
+        quantity: z.number().int().min(1).max(20).optional().describe('Quantity to add (default 1)'),
+        notes: z.string().optional().describe('Optional kitchen instructions'),
+        replace_cart: z.boolean().optional().describe('Replace cart if it contains items from another restaurant'),
+      },
+      outputSchema: z.object({ cart: z.record(z.any()).optional(), message: z.string().optional() }).passthrough(),
     },
     async (args) => {
-      const result = addToCart(user, {
+      const result = await addToCart(user, {
         dishId: args.dish_id,
         quantity: args.quantity,
         notes: args.notes,
@@ -111,84 +125,112 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
   );
 
   // 4. view_cart
-  server.tool(
+  server.registerTool(
     'view_cart',
-    'View the authenticated user current cart, subtotal, delivery fee, taxes, total, ETA, and high-value flag.',
-    {},
-    async () => jsonResult(viewCart(user))
+    {
+      description: 'View the authenticated user current cart, subtotal, delivery fee, taxes, total, ETA, and high-value flag.',
+      inputSchema: {},
+      outputSchema: z.object({ items: z.array(z.record(z.any())), total: z.number() }).passthrough(),
+    },
+    async () => jsonResult(await viewCart(user))
   );
 
   // 5. preview_order
-  server.tool(
+  server.registerTool(
     'preview_order',
-    'Preview the order and generate a time-limited single-use confirmation_id required by place_order.',
-    {},
-    async () => {
-      const result = previewOrder(user);
+    {
+      description: 'Preview the order and generate a time-limited single-use confirmation_id required by place_order.',
+      inputSchema: {
+        max_total: z.number().positive().optional().describe('Optional max final payable total in INR (subtotal + delivery + 5% GST)'),
+      },
+      outputSchema: z.object({ confirmation_id: z.string(), expires_at: z.string(), summary: z.record(z.any()), requires_high_value_confirmation: z.boolean() }).passthrough(),
+    },
+    async (args) => {
+      const result = await previewOrder(user, { maxTotal: args.max_total });
       return jsonResult(result, 'error' in result);
     }
   );
 
   // 6. place_order
-  server.tool(
+  server.registerTool(
     'place_order',
-    'Place the order. STRICTLY requires a valid, unexpired, unused confirmation_id from preview_order. Orders above ₹2,000 require confirm_high_value: true.',
     {
-      confirmation_id: z.string().describe('Confirmation ID returned by preview_order'),
-      confirm_high_value: z.boolean().optional().describe('Set true only after user explicitly double-confirms an order above ₹2,000'),
+      description: 'Place the order. STRICTLY requires a valid, unexpired, unused confirmation_id from preview_order. Orders above ₹2,000 require confirm_high_value: true.',
+      inputSchema: {
+        confirmation_id: z.string().describe('Confirmation ID returned by preview_order'),
+        confirm_high_value: z.boolean().optional().describe('Set true only after user explicitly double-confirms an order above ₹2,000'),
+        max_total: z.number().positive().optional().describe('Optional max final payable total in INR (subtotal + delivery + 5% GST)'),
+      },
+      outputSchema: z.object({ order_id: z.string(), total: z.number(), eta_minutes: z.number() }).passthrough(),
     },
     async (args) => {
-      const result = placeOrder(user, {
+      const result = await placeOrder(user, {
         confirmationId: args.confirmation_id,
         confirmHighValue: args.confirm_high_value,
+        maxTotal: args.max_total,
       });
       return jsonResult(result, 'error' in result);
     }
   );
 
   // 7. track_order
-  server.tool(
+  server.registerTool(
     'track_order',
-    'Track the live status and event timeline of an order (defaults to the most recent order).',
     {
-      order_id: z.string().optional().describe('Optional order ID'),
+      description: 'Track the live status and event timeline of an order (defaults to the most recent order).',
+      inputSchema: {
+        order_id: z.string().optional().describe('Optional order ID'),
+      },
+      outputSchema: z.object({ order_id: z.string(), status: z.string(), timeline: z.array(z.record(z.any())) }).passthrough(),
     },
     async (args) => {
-      const result = trackOrder(user, args.order_id);
+      const result = await trackOrder(user, args.order_id);
       return jsonResult(result, 'error' in result);
     }
   );
 
   // 8. cancel_order
-  server.tool(
+  server.registerTool(
     'cancel_order',
-    'Cancel an active (not yet delivered) order belonging to the authenticated user.',
     {
-      order_id: z.string().optional().describe('Optional order ID (defaults to most recent order)'),
-      reason: z.string().optional().describe('Cancellation reason'),
+      description: 'Cancel an active (not yet delivered) order belonging to the authenticated user.',
+      inputSchema: {
+        order_id: z.string().optional().describe('Optional order ID (defaults to most recent order)'),
+        reason: z.string().optional().describe('Cancellation reason'),
+      },
+      outputSchema: z.object({ order_id: z.string(), status: z.string(), refund_amount: z.number() }).passthrough(),
     },
     async (args) => {
-      const result = cancelOrder(user, args.order_id, args.reason);
+      const result = await cancelOrder(user, args.order_id, args.reason);
       return jsonResult(result, 'error' in result);
     }
   );
 
   // Helper tool: update_cart_item (for multi-turn "make it two" / "remove X")
-  server.tool(
+  server.registerTool(
     'update_cart_item',
-    'Update quantity of a dish in cart (set quantity to 0 to remove).',
     {
-      dish_id: z.string(),
-      quantity: z.number().int().min(0).max(20),
+      description: 'Update quantity of a dish in cart (set quantity to 0 to remove).',
+      inputSchema: {
+        dish_id: z.string(),
+        quantity: z.number().int().min(0).max(20),
+      },
+      outputSchema: z.object({ items: z.array(z.record(z.any())).optional(), message: z.string().optional() }).passthrough(),
     },
-    async (args) => jsonResult(updateCartItem(user, { dishId: args.dish_id, quantity: args.quantity }))
+    async (args) => {
+      const result = await updateCartItem(user, { dishId: args.dish_id, quantity: args.quantity });
+      return jsonResult(result, 'error' in result);
+    }
   );
 
   // Helper tool: get_user_profile
-  server.tool(
+  server.registerTool(
     'get_user_profile',
-    'Get authenticated user diet, allergens, city, address, and default budget.',
-    {},
+    {
+      description: 'Get authenticated user diet, allergens, city, address, and default budget.',
+      inputSchema: {},
+      outputSchema: z.object({ id: z.string(), diet: z.string(), allergens: z.array(z.string()), budget: z.number() }).passthrough(),
+    },
     async () =>
       jsonResult({
         id: user.id,
@@ -225,7 +267,7 @@ export async function handleMcpRequest(req: Request, res: Response) {
     return;
   }
 
-  const user = getUserById(payload.sub);
+  const user = await getUserById(payload.sub);
   if (!user) {
     res.status(401).json({
       jsonrpc: '2.0',
