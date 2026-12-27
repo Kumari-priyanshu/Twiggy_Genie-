@@ -67,15 +67,19 @@ export default function App() {
       const dedupeKey = data.eventId || `${data.orderId}:${data.status}:${data.timestamp}`;
       if (seenEventIds.has(dedupeKey)) return;
       seenEventIds.add(dedupeKey);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `live_${dedupeKey}`,
-          role: 'system',
-          content: `🛵 Live Update (${data.orderId}): ${data.status.replace(/_/g, ' ')} — ${data.message}`,
-          createdAt: data.timestamp,
-        },
-      ]);
+      const msgId = `live_${dedupeKey}`;
+      setMessages((prev) => {
+        if (prev.some((m) => m.id === msgId)) return prev;
+        return [
+          ...prev,
+          {
+            id: msgId,
+            role: 'system',
+            content: `🛵 Live Update (${data.orderId}): ${data.status.replace(/_/g, ' ')} — ${data.message}`,
+            createdAt: data.timestamp,
+          },
+        ];
+      });
       api.getOrders().then((o) => setOrders(o.orders)).catch(() => {});
     });
     return unsubscribe;

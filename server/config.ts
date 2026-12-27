@@ -74,6 +74,37 @@ export function detectLLMConfig(): LLMConfig {
   };
 }
 
+/**
+ * Per-model token pricing in USD per 1M tokens (input / output).
+ * If a model is not listed here or provider usage is omitted, cost is reported as null ("unknown").
+ */
+export const MODEL_PRICING_USD_PER_1M: Record<string, { input: number; output: number }> = {
+  'gpt-4o-mini': { input: 0.15, output: 0.6 },
+  'openai/gpt-4o-mini': { input: 0.15, output: 0.6 },
+  'gpt-4o': { input: 2.5, output: 10.0 },
+  'openai/gpt-4o': { input: 2.5, output: 10.0 },
+  'gpt-4.1-mini': { input: 0.4, output: 1.6 },
+  'openai/gpt-4.1-mini': { input: 0.4, output: 1.6 },
+  'gemini-2.0-flash': { input: 0.1, output: 0.4 },
+  'gemini-2.5-flash': { input: 0.3, output: 2.5 },
+  'gemini-2.5-flash-lite': { input: 0.1, output: 0.4 },
+  'gemini-2.5-pro': { input: 1.25, output: 10.0 },
+  'llama-3.3-70b-versatile': { input: 0.59, output: 0.79 },
+};
+
+export function estimateLlmCostUsd(
+  model: string,
+  promptTokens: number,
+  completionTokens: number,
+  sawUsage: boolean
+): number | null {
+  if (!sawUsage) return null;
+  const key = model.trim().toLowerCase().replace(/^models\//, '').replace(/^google\//, '');
+  const price = MODEL_PRICING_USD_PER_1M[model.trim().toLowerCase()] || MODEL_PRICING_USD_PER_1M[key];
+  if (!price) return null;
+  return Number(((promptTokens * price.input + completionTokens * price.output) / 1_000_000).toFixed(6));
+}
+
 export const CITIES: Record<string, { name: string; lat: number; lng: number; trafficFactor: number; defaultArea: string }> = {
   Bengaluru: { name: 'Bengaluru', lat: 12.9716, lng: 77.5946, trafficFactor: 1.35, defaultArea: 'Indiranagar' },
   Mumbai: { name: 'Mumbai', lat: 19.076, lng: 72.8777, trafficFactor: 1.4, defaultArea: 'Bandra West' },

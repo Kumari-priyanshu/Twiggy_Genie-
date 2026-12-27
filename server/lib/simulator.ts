@@ -57,6 +57,20 @@ export function startOrderSimulation(orderId: string, userId: string, currentSta
               [eventId, orderId, step.status, step.message, now],
               client
             );
+            // Persist live order update in chat_messages so it survives page reloads.
+            await dbRun(
+              `INSERT INTO chat_messages (id, user_id, role, content, tool_trace_json, metadata_json, created_at)
+               VALUES ($1, $2, 'system', $3, NULL, $4, $5)
+               ON CONFLICT (id) DO NOTHING`,
+              [
+                `live_${eventId}`,
+                userId,
+                `🛵 Live Update (${orderId}): ${step.status.replace(/_/g, ' ')} — ${step.message}`,
+                JSON.stringify({ liveOrderUpdate: true, eventId, orderId, status: step.status }),
+                now,
+              ],
+              client
+            );
             return true;
           });
 

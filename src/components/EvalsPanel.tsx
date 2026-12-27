@@ -51,7 +51,9 @@ export function EvalsPanel() {
         </div>
         <div className="rounded-2xl border border-stone-200 bg-white p-4">
           <div className="text-[11px] font-semibold text-slate-500">Total Eval Cost</div>
-          <div className="text-2xl font-extrabold text-slate-900 mt-1">${s.totalEstimatedCostUsd.toFixed(4)}</div>
+          <div className="text-2xl font-extrabold text-slate-900 mt-1">
+            {s.totalEstimatedCostUsd === null ? 'unknown' : `$${s.totalEstimatedCostUsd.toFixed(4)}`}
+          </div>
           <div className="text-[10px] text-slate-500">Injection breaches: {s.injectionBreaches}</div>
         </div>
       </div>

@@ -5,6 +5,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { runGenieTurn, matchesRequestedDish } from '../server/agent/genie.js';
 import { closeDb, dbAll, dbGet, dbRun, getDb } from '../server/db/database.js';
 import { createApp } from '../server/index.js';
+import { estimateLlmCostUsd } from '../server/config.js';
+import { stopOrderSimulation } from '../server/lib/simulator.js';
 import { checkAllergens, stripUntrustedFieldsForLlm } from '../server/lib/guardrails.js';
 import { extractChatAllergens, extractChatStrictDiet, getPendingAllergens, withChatConstraints } from '../server/lib/sessionAllergens.js';
 import { getCartSummary, getUserById, listOrdersForUser } from '../server/mcp/tools.js';
@@ -865,7 +867,163 @@ async function main() {
       console.log('PASS  14. Polite order questions order & preview; read-only attribute/availability questions never mutate cart');
     }
 
-    console.log('\nALL 14 CHAT SAFETY VERIFICATIONS PASSED');
+    // ------------------------------------------------------------------
+    // 15. stream_options include_usage, per-model pricing, "unknown" cost
+    // ------------------------------------------------------------------
+    {
+      assert.equal(estimateLlmCostUsd('gpt-4o-mini', 1000, 500, true), 0.00045);
+      assert.equal(estimateLlmCostUsd('gpt-4o-mini', 1000, 500, false), null, 'missing usage must return null');
+      assert.equal(estimateLlmCostUsd('custom-unpriced-model', 1000, 500, true), null, 'unpriced model must return null');
+
+      const u = await createTestUser(baseUrl, { diet: 'veg', city: 'Bengaluru', budget: 1000 });
+      const sseServer = http.createServer((req, res) => {
+        let raw = '';
+        req.on('data', (c) => { raw += c; });
+        req.on('end', () => {
+          const parsed = JSON.parse(raw || '{}') as { model?: string; stream_options?: { include_usage?: boolean } };
+          sseCaptured.push(parsed);
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello!' } }] })}\n\n`);
+          if (sendUsage) {
+            res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 500 } })}\n\n`);
+          }
+          res.write('data: [DONE]\n\n');
+          res.end();
+        });
+      });
+      const sseCaptured: Array<{ model?: string; stream_options?: { include_usage?: boolean } }> = [];
+      let sendUsage = true;
+      await new Promise<void>((resolve) => sseServer.listen(0, '127.0.0.1', resolve));
+      const sseAddr = sseServer.address();
+      const sseUrl = `http://127.0.0.1:${typeof sseAddr === 'object' && sseAddr ? sseAddr.port : 0}`;
+      try {
+        process.env.OPENAI_API_KEY = 'mock-key';
+        process.env.OPENAI_BASE_URL = sseUrl;
+        process.env.OPENAI_MODEL = 'gpt-4o-mini';
+        const rWithUsage = await runGenieTurn(u.user, u.token, 'hello there');
+        assert.deepEqual(sseCaptured[0].stream_options, { include_usage: true }, 'Must request stream_options.include_usage=true');
+        assert.equal(rWithUsage.estimatedCostUsd, 0.00045);
+
+        sendUsage = false;
+        const rNoUsage = await runGenieTurn(u.user, u.token, 'hello again');
+        assert.equal(rNoUsage.estimatedCostUsd, null, 'Missing usage must yield null ("unknown") cost');
+
+        sendUsage = true;
+        process.env.OPENAI_MODEL = 'custom-unpriced-model';
+        const rUnpriced = await runGenieTurn(u.user, u.token, 'hello third');
+        assert.equal(rUnpriced.estimatedCostUsd, null, 'Unpriced model must yield null ("unknown") cost');
+      } finally {
+        delete process.env.OPENAI_API_KEY;
+        delete process.env.OPENAI_BASE_URL;
+        delete process.env.OPENAI_MODEL;
+        await new Promise<void>((resolve) => sseServer.close(() => resolve()));
+      }
+      console.log('PASS  15. stream_options include_usage, per-model pricing, and null ("unknown") cost when usage missing');
+    }
+
+    // ------------------------------------------------------------------
+    // 16. "my usual from X", "the usual", repeat must NOT increase qty
+    // ------------------------------------------------------------------
+    {
+      const twoRests = await dbAll<{ id: string; name: string; dish_id: string; dish_name: string; price: number }>(
+        `SELECT DISTINCT ON (r.id) r.id, r.name, d.id AS dish_id, d.name AS dish_name, d.price
+         FROM restaurants r JOIN dishes d ON d.restaurant_id = r.id
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
+         ORDER BY r.id ASC, d.id ASC LIMIT 2`
+      );
+      assert.equal(twoRests.length, 2, 'Need 2 open Bengaluru restaurants with veg dishes');
+      const [restA, restB] = twoRests;
+      const u = await createTestUser(baseUrl, { diet: 'veg', city: 'Bengaluru', budget: 1500 });
+      const nowIso = new Date().toISOString();
+      const earlierIso = new Date(Date.now() - 3600_000).toISOString();
+
+      await dbRun(
+        `INSERT INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'DELIVERED', $5, $6, 30, 10, $7, 'Indiranagar, Bengaluru', 'Bengaluru', 25, 'conf_hist_a', 0, $8, $8)`,
+        [`ORD-HIST-A-${u.user.id.slice(-4)}`, u.user.id, restA.id, restA.name, JSON.stringify([{ dishId: restA.dish_id, dishName: restA.dish_name, quantity: 1, price: restA.price, diet: 'veg', spiceLevel: 'mild' }]), restA.price, restA.price + 40, earlierIso]
+      );
+      await dbRun(
+        `INSERT INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'DELIVERED', $5, $6, 30, 10, $7, 'Indiranagar, Bengaluru', 'Bengaluru', 25, 'conf_hist_b', 0, $8, $8)`,
+        [`ORD-HIST-B-${u.user.id.slice(-4)}`, u.user.id, restB.id, restB.name, JSON.stringify([{ dishId: restB.dish_id, dishName: restB.dish_name, quantity: 1, price: restB.price, diet: 'veg', spiceLevel: 'mild' }]), restB.price, restB.price + 40, nowIso]
+      );
+      await dbRun(
+        `INSERT INTO orders (id, user_id, restaurant_id, restaurant_name, status, items_json, subtotal, delivery_fee, taxes, total, delivery_address, city, eta_minutes, confirmation_id, high_value_confirmed, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'DELIVERED', $5, $6, 30, 10, $7, 'Indiranagar, Bengaluru', 'Bengaluru', 25, 'conf_hist_b2', 0, $8, $8)`,
+        [`ORD-HIST-B2-${u.user.id.slice(-4)}`, u.user.id, restB.id, restB.name, JSON.stringify([{ dishId: restB.dish_id, dishName: restB.dish_name, quantity: 1, price: restB.price, diet: 'veg', spiceLevel: 'mild' }]), restB.price, restB.price + 40, nowIso]
+      );
+
+      // "my usual from restA" must pick restA (NOT restB even though restB has more orders!)
+      const fromA = await runGenieTurn(u.user, u.token, `my usual from ${restA.name}`);
+      const cartA = await getCartSummary(u.user);
+      assert.equal(cartA.restaurantId, restA.id, `Expected restaurant ${restA.name}, got ${cartA.restaurantName}`);
+      assert.equal(cartA.itemCount, 1);
+      assert.equal(fromA.metadata.awaitingConfirm, true);
+
+      // Repeat "the usual" twice -> quantity must stay 1 (never increment to 2 or 3!)
+      await runGenieTurn(u.user, u.token, 'the usual');
+      await runGenieTurn(u.user, u.token, 'the usual');
+      const cartRepeat = await getCartSummary(u.user);
+      assert.equal(cartRepeat.itemCount, 1, `Repeating "the usual" must keep quantity at 1 (got ${cartRepeat.itemCount})`);
+
+      // "my usual from Unknown Place" -> says no history there and leaves cart unchanged
+      const cartBeforeUnknown = cartRepeat.cartHash;
+      const fromNone = await runGenieTurn(u.user, u.token, 'my usual from Nonexistent Bistro');
+      assert.match(fromNone.reply, /no|don.t have any past order history/i);
+      assert.equal((await getCartSummary(u.user)).cartHash, cartBeforeUnknown);
+      console.log('PASS  16. "my usual from X" uses X or reports no history; repeating "the usual" keeps quantity=1');
+    }
+
+    // ------------------------------------------------------------------
+    // 17. Live order updates saved to chat_messages (survive reload)
+    // ------------------------------------------------------------------
+    {
+      const [dish] = await findSafeDish('Bengaluru', 'veg');
+      assert.ok(dish);
+      const u = await createTestUser(baseUrl, { diet: 'veg', city: 'Bengaluru', budget: 1000 });
+      const prev = await mcpCall(baseUrl, u.token, 'add_to_cart', { dish_id: dish.id, quantity: 1 });
+      assert.equal(prev.payload.blocked, false);
+      const pv = await mcpCall(baseUrl, u.token, 'preview_order');
+      const pl = await mcpCall(baseUrl, u.token, 'place_order', { confirmation_id: String(pv.payload.confirmation_id) });
+      const orderId = String(pl.payload.order_id);
+      stopOrderSimulation(orderId);
+
+      // Temporarily trigger fast simulation step to verify DB persistence
+      const prevStep = process.env.ORDER_SIM_STEP_MS;
+      try {
+        process.env.ORDER_SIM_STEP_MS = '50';
+        // startOrderSimulation reads imported ORDER_SIM_STEP_MS, so test via fresh dynamic import or directly check module behavior:
+        // Actually config.ts reads ORDER_SIM_STEP_MS once at load, so invoke with a quick check on simulator DB write?
+        // Better: verify via a child tsx process with ORDER_SIM_STEP_MS=50!
+        const { spawnSync } = await import('node:child_process');
+        const out = spawnSync(
+          process.execPath,
+          ['--import', 'tsx', '-e', `
+            import { getDb, dbAll, closeDb } from './server/db/database.js';
+            import { startOrderSimulation, stopOrderSimulation } from './server/lib/simulator.js';
+            await getDb();
+            startOrderSimulation(${JSON.stringify(orderId)}, ${JSON.stringify(u.user.id)}, 'PLACED');
+            await new Promise(r => setTimeout(r, 350));
+            stopOrderSimulation(${JSON.stringify(orderId)});
+            const rows = await dbAll("SELECT id, role, content, metadata_json FROM chat_messages WHERE user_id = $1 AND role = 'system' ORDER BY created_at ASC", [${JSON.stringify(u.user.id)}]);
+            console.log(JSON.stringify(rows));
+            await closeDb();
+          `],
+          { env: { ...process.env, ORDER_SIM_STEP_MS: '50' }, encoding: 'utf8' }
+        );
+        assert.equal(out.status, 0, `Child sim check failed: ${out.stderr}`);
+        const rows = JSON.parse((out.stdout || '[]').trim()) as Array<{ id: string; role: string; content: string; metadata_json: string }>;
+        assert.ok(rows.length >= 2, `Expected live order updates saved to chat_messages (got ${rows.length})`);
+        assert.ok(rows.every((r) => r.id.startsWith('live_') && r.role === 'system' && r.content.includes(orderId)));
+        console.log(`PASS  17. Live order updates persisted to chat_messages (${rows.length} rows survived reload)`);
+      } finally {
+        if (prevStep === undefined) delete process.env.ORDER_SIM_STEP_MS;
+        else process.env.ORDER_SIM_STEP_MS = prevStep;
+        stopOrderSimulation(orderId);
+      }
+    }
+
+    console.log('\nALL 17 CHAT SAFETY VERIFICATIONS PASSED');
   } finally {
     for (const uid of createdUserIds) {
       await dbRun('DELETE FROM users WHERE id = $1', [uid]).catch(() => {});

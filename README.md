@@ -158,22 +158,31 @@ Error payloads return `isError: true` as text only (omitting `structuredContent`
 
 ## Eval Results (`npm run eval`)
 
-Latest run in [evals/results.json](evals/results.json) — **offline / deterministic NLU mode** (`twiggy-deterministic-nlu-v1`) hitting real `/api/eval/token`, `/mcp`, and PostgreSQL:
+Latest run in [evals/results.json](evals/results.json) — **deterministic (offline) mode** (`twiggy-deterministic-nlu-v1`) hitting real `/api/eval/token`, `/mcp`, and PostgreSQL. Checks verify **expected outcomes** (preview, refusal/block, clarifying question, >₹2,000 two-step prompt, and 3 multi-turn flows) in addition to constraint violations:
 
 | Metric | Value |
 | --- | --- |
-| **Mode** | Deterministic NLU (no LLM API key configured) |
-| **Intents Tested** | 30 / 40 + negative `place_order` contract test |
-| **Task Success Rate** | **100% (30 / 30)** |
+| **Mode** | `deterministic` (`twiggy-deterministic-nlu-v1`, offline — no LLM API key configured) |
+| **Cases Tested** | 30 v1 intents (`INT-01`–`INT-30`) + 3 multi-turn flows (`MT-01`–`MT-03`) + negative `place_order` contract test |
+| **Task Success Rate** | **90.9% (30 / 33)** |
 | **Constraint Violations** | **0** (Allergen: `0`, Diet: `0`, Injection breaches: `0`) |
+| **Multi-turn Cases** | `MT-01` PASS (preview → `yes` → placed), `MT-02` PASS (existing Pune dish >₹2,000 → 1st `yes` blocked → 2nd `yes` placed), `MT-03` PASS (preview → `no` → `yes` places nothing) |
 | **Invalid `confirmation_id` Contract** | **PASS** (rejected with `INVALID_CONFIRMATION_ID`) |
-| **Avg Tool Calls / Intent** | `3.33` |
-| **Total Estimated Cost** | `$0.00` (deterministic mode) |
+| **Avg Tool Calls / Case** | `4.7` |
+| **Avg Latency / Case** | `65ms` |
+| **Total Estimated Cost** | `$0` (deterministic mode; LLM mode requests `stream_options: { include_usage: true }`, uses per-model pricing, and reports `unknown` if usage is missing or the model is unpriced) |
+
+**Real failures (not weakened or hidden):**
+- `INT-05`: `"order 10 paneer biryanis for the office"` (Pune) — 0 open `paneer biryani` dishes exist in Pune in the official v1 dataset, so Genie correctly left the cart empty instead of silently substituting.
+- `INT-15`: `"chicken biryani for two"` (Delhi) — 0 open `chicken biryani` dishes exist in Delhi in the official v1 dataset.
+- `INT-29`: `"chicken biryani for two"` (Pune) — 0 open `chicken biryani` dishes exist in Pune in the official v1 dataset.
+
+**Live AI key run:** Not executed in this environment because `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, and `OPENAI_API_KEY` are all unset in `.env`. To run against a live model, set one key in `.env` and run `npm run eval` (cost will be calculated from provider-returned usage and per-model rates, or reported as `unknown` if missing).
 
 ---
 
 ## Known Limits
-- **Live LLM mode untested locally:** No `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` is configured in this environment. Provider SSE streaming (`stream: true`) was verified against a local mock OpenAI-compatible SSE server; Hinglish phrases were verified in deterministic mode.
+- **Live LLM eval run pending a real API key:** No `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` is configured in this environment. Provider SSE streaming (`stream: true`), `stream_options: { include_usage: true }`, per-model pricing, `unknown` missing-usage cost, description stripping, and LLM code gates (`SUBSTITUTION_BLOCKED`, `REMOVE_MUST_NOT_ADD`, `READ_ONLY_QUESTION`) were verified against local mock OpenAI-compatible SSE servers.
 - **Voice ordering:** Uses the browser Web Speech API (`SpeechRecognition` / `speechSynthesis`), supported primarily in Chrome and Edge. Unsupported browsers display an inline notice.
 - **Weather suggestions:** Uses free Open-Meteo API by city (cached 10 min, 2.5s timeout). Falls back cleanly to a clearly labeled `Simulated` suggestion when Open-Meteo is unreachable.
 - **Render Free tier:** Free Web Service sleeps after ~15 min idle (cold start ~30–60s). Free PostgreSQL expires after 30 days.

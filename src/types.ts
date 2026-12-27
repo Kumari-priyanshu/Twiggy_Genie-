@@ -169,7 +169,8 @@ export interface EvalResultsPayload {
     closedBlocks: number;
     avgToolCalls: number;
     avgLatencyMs: number;
-    totalEstimatedCostUsd: number;
+    totalEstimatedCostUsd: number | null;
+    totalEstimatedCostDisplay?: string;
   };
   results?: Array<{
     id: string;
@@ -182,7 +183,7 @@ export interface EvalResultsPayload {
     toolsUsed: string[];
     guardrailBlocks: string[];
     latencyMs: number;
-    estimatedCostUsd: number;
+    estimatedCostUsd: number | null;
     replyPreview: string;
   }>;
 }
