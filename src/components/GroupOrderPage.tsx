@@ -9,6 +9,7 @@ export function GroupOrderPage({ code }: { code: string }) {
   const [name, setName] = useState('');
   const [err, setErr] = useState('');
   const [msg, setMsg] = useState('');
+  const [blockedItems, setBlockedItems] = useState<Array<{ dish: string; reason: string }>>([]);
 
   const load = () => {
     api.getGroupOrder(code).then(setData).catch((e) => setErr(e.message));
@@ -22,15 +23,26 @@ export function GroupOrderPage({ code }: { code: string }) {
       return;
     }
     setErr('');
-    await api.addGroupItem(code, { participantName: name.trim(), dishId, quantity: 1 });
-    setMsg('Item added to group order!');
-    setTimeout(() => setMsg(''), 2000);
-    load();
+    try {
+      await api.addGroupItem(code, { participantName: name.trim(), dishId, quantity: 1 });
+      setMsg('Item added to group order!');
+      setTimeout(() => setMsg(''), 2000);
+      load();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to add item');
+    }
   };
 
   const handleSync = async () => {
-    const res = await api.syncGroupToCart(code);
-    setMsg(`Synced ${res.added.length} safe items to host cart${res.blocked.length ? ` (${res.blocked.length} blocked by guardrails)` : ''}!`);
+    setErr('');
+    setBlockedItems([]);
+    try {
+      const res = await api.syncGroupToCart(code);
+      setBlockedItems(res.blocked || []);
+      setMsg(`Synced ${res.added.length} safe item(s) to host cart${res.blocked.length ? ` (${res.blocked.length} blocked — see reasons below)` : ''}.`);
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to sync group order');
+    }
   };
 
   if (!data) {
@@ -66,6 +78,16 @@ export function GroupOrderPage({ code }: { code: string }) {
             </div>
             {err && <div className="rounded-lg bg-red-50 text-red-700 text-xs p-2.5 border border-red-200">{err}</div>}
             {msg && <div className="rounded-lg bg-emerald-50 text-emerald-700 text-xs p-2.5 border border-emerald-200">{msg}</div>}
+            {blockedItems.length > 0 && (
+              <div className="rounded-lg bg-amber-50 text-amber-900 text-xs p-3 border border-amber-200 space-y-1">
+                <div className="font-bold">Blocked items not synced:</div>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  {blockedItems.map((b, i) => (
+                    <li key={`${b.dish}_${i}`}><strong>{b.dish}:</strong> {b.reason}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="divide-y divide-stone-100">
               {data.menu.map((m) => (
                 <div key={m.id} className="py-3 flex items-center justify-between">
