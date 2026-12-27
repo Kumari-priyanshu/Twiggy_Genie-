@@ -144,7 +144,7 @@ interface SpeechRecLike {
   interimResults: boolean;
   onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
   onend: (() => void) | null;
-  onerror: (() => void) | null;
+  onerror: ((e: { error?: string }) => void) | null;
   start: () => void;
   stop: () => void;
 }
@@ -171,6 +171,7 @@ export function ChatPanel({
   const [input, setInput] = useState('');
   const [listening, setListening] = useState(false);
   const [ttsEnabled, setTtsEnabled] = useState(false);
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recRef = useRef<SpeechRecLike | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const lastSpokenId = useRef<string | null>(null);
@@ -200,9 +201,10 @@ export function ChatPanel({
     };
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SR) {
-      alert('Voice ordering uses the browser Web Speech API (try Chrome or Edge).');
+      setVoiceNotice('Voice input is not supported in this browser. Try Chrome or Edge, or type your order below.');
       return;
     }
+    setVoiceNotice(null);
     if (listening) {
       recRef.current?.stop();
       setListening(false);
@@ -219,10 +221,26 @@ export function ChatPanel({
       }
     };
     rec.onend = () => setListening(false);
-    rec.onerror = () => setListening(false);
+    rec.onerror = (e) => {
+      setListening(false);
+      setVoiceNotice(
+        e?.error === 'not-allowed'
+          ? 'Microphone permission denied. Allow mic access in browser settings to use voice ordering.'
+          : 'Could not capture voice input. Please try again or type your message.'
+      );
+    };
     recRef.current = rec;
     setListening(true);
     rec.start();
+  };
+
+  const toggleTts = () => {
+    if (!ttsEnabled && (typeof window === 'undefined' || !('speechSynthesis' in window))) {
+      setVoiceNotice('Spoken replies (text-to-speech) are not supported in this browser.');
+      return;
+    }
+    setVoiceNotice(null);
+    setTtsEnabled((v) => !v);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -256,7 +274,7 @@ export function ChatPanel({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setTtsEnabled((v) => !v)}
+            onClick={toggleTts}
             title={ttsEnabled ? 'Disable voice replies' : 'Enable voice replies (TTS)'}
             className={`rounded-lg p-2 text-xs transition ${ttsEnabled ? 'bg-twiggy-100 text-twiggy-700' : 'text-slate-400 hover:bg-stone-100 hover:text-slate-600'}`}
           >
@@ -381,6 +399,14 @@ export function ChatPanel({
               {s.label}
             </button>
           ))}
+        </div>
+      )}
+
+      {/* Voice status / unsupported notice */}
+      {voiceNotice && (
+        <div className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 flex items-center justify-between gap-2">
+          <span>{voiceNotice}</span>
+          <button type="button" onClick={() => setVoiceNotice(null)} className="text-[11px] font-bold text-amber-800 hover:underline">Dismiss</button>
         </div>
       )}
 

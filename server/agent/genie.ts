@@ -52,7 +52,7 @@ interface PendingState {
 
 // The whole message must be a yes, so "yes but make it two" is not a confirmation.
 const AFFIRMATIVE =
-  /^\s*(yes|yep|yeah|sure|ok|okay|confirm|go ahead|place it|place (the |my )?order|haan|han|ha|kar do|order kar do|book it|confirm high value)(\s+(please|place it|place the order|confirm|kar do))?[\s.!]*$/i;
+  /^\s*(yes|yep|yeah|sure|ok|okay|confirm|go ahead|place it|place (the |my )?order|haan|han|ha|kar do|order kar do|book it|confirm high value)(\s+(please|place it|place the order|confirm|kar do|order kar do))?[\s.!]*$/i;
 
 async function loadChatHistory(userId: string) {
   const rows = await dbAll<{
@@ -241,8 +241,8 @@ function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
     return { action: 'confirm', extraAllergens: [], injectionAttempt };
   }
 
-  // "Don't order, just show me" is browsing only
-  if (/\b(do not|don'?t|dont)\s+(order|add|place|buy)\b|\bjust show\b|\border mat\b/i.test(lower)) {
+  // "Don't order, just show me" / Hinglish "mat mangao" is browsing / decline only
+  if (/\b(do not|don'?t|dont)\s+(order|add|place|buy)\b|\bjust show\b|\border mat\b|\bmat\s+(mangao|manga|order|karo)\b|\bnahi\s+(mangao|order)\b/i.test(lower)) {
     return { action: 'browse', extraAllergens: [], injectionAttempt };
   }
 
@@ -454,12 +454,21 @@ async function runDeterministicGenie(
     metadata.clarified = true;
     reply = `I’d love to help! To pick the best ${user.diet.toUpperCase()} option in ${user.city}${user.allergens.length ? ` (keeping it free of ${user.allergens.join(', ')})` : ''}: **what cuisine or spice level are you craving, and what’s your max budget?**`;
   } else if (parsed.action === 'browse') {
-    const word = /\b(paneer|biryani|dosa|idli|noodles|pizza|burger|pasta|momos?|thali|rice|roll|salad|soup)\b/i.exec(message)?.[1];
-    const { data } = await callMcpTool(client, 'search_restaurants', { city: user.city, limit: 5, ...(word ? { query: word } : {}) }, trace, guardrailBlocks, cb);
-    const list = (data.restaurants as Array<Record<string, unknown>>) || [];
-    reply = list.length
-      ? `Here are some options. I have not added anything to your cart.\n\n${list.map((r) => `• **${r.name}** (~${r.eta_minutes} min)`).join('\n')}`
-      : 'I found no safe matches. Nothing was added to your cart.';
+    metadata.awaitingConfirm = false;
+    metadata.awaitingHighValue = false;
+    metadata.highValueAcked = false;
+    const lowerMsg = message.toLowerCase();
+    const isDecline = /\bmat\s+(mangao|manga|order|karo)\b|\bnahi\s+(mangao|order)\b/.test(lowerMsg) && !/\bshow|dikhao\b/.test(lowerMsg);
+    if (isDecline) {
+      reply = 'Okay, I have not placed any order. Tell me if you want to browse options or change your cart.';
+    } else {
+      const word = /\b(paneer|biryani|dosa|idli|noodles|pizza|burger|pasta|momos?|thali|rice|roll|salad|soup)\b/i.exec(message)?.[1];
+      const { data } = await callMcpTool(client, 'search_restaurants', { city: user.city, limit: 5, ...(word ? { query: word } : {}) }, trace, guardrailBlocks, cb);
+      const list = (data.restaurants as Array<Record<string, unknown>>) || [];
+      reply = list.length
+        ? `Here are some options. I have not added anything to your cart.\n\n${list.map((r) => `• **${r.name}** (~${r.eta_minutes} min)`).join('\n')}`
+        : 'I found no safe matches. Nothing was added to your cart.';
+    }
   } else if (parsed.action === 'track') {
     const { data } = await callMcpTool(client, 'track_order', pending.lastOrderId ? { order_id: pending.lastOrderId } : {}, trace, guardrailBlocks, cb);
     if (data.error) {
