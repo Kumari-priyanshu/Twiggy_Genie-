@@ -89,7 +89,7 @@ export function AuthModal({ onAuthenticated }: { onAuthenticated: (user: UserPro
           </div>
           <div className="mt-8 rounded-2xl bg-white/15 p-4 text-xs backdrop-blur-sm">
             <div className="font-semibold text-white">Try Demo Account Instantly</div>
-            <div className="mt-1 text-orange-100">Bengaluru · Vegetarian · No Peanuts · Past orders from Meghana’s</div>
+            <div className="mt-1 text-orange-100">Bengaluru · Vegetarian · No Peanuts · Past orders saved for memory</div>
             <button
               type="button"
               onClick={handleDemoLogin}

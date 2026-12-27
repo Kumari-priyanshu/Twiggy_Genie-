@@ -1,4 +1,7 @@
-import { dbAll } from '../db/database.js';
+import { dbAll, dbGet } from '../db/database.js';
+import { evaluateDishGuardrails, normalizeAllergens } from './guardrails.js';
+import { withChatAllergens } from './sessionAllergens.js';
+import type { Diet } from './types.js';
 
 export interface PreferenceMemory {
   favoriteRestaurants: Array<{ restaurantId: string; restaurantName: string; count: number }>;
@@ -69,14 +72,49 @@ export async function getContextualSuggestions(userId: string, city: string, die
   const suggestions: ContextualSuggestion[] = [];
 
   if (memory.favoriteDishes.length > 0) {
-    const fav = memory.favoriteDishes[0];
-    suggestions.push({
-      id: 'memory-usual',
-      label: `Your usual from ${fav.restaurantName.split('—')[0].trim()}`,
-      prompt: `Order ${fav.dishName} from ${fav.restaurantName}`,
-      tag: 'Memory',
-      reason: `Ordered ${fav.count}x before`,
-    });
+    const userRow = await dbGet<{ diet: string; allergens_json: string }>('SELECT diet, allergens_json FROM users WHERE id = $1', [userId]);
+    const effectiveUser = userRow
+      ? await withChatAllergens({
+          id: userId,
+          email: '',
+          name: '',
+          address: '',
+          city,
+          lat: 0,
+          lng: 0,
+          diet: userRow.diet as Diet,
+          allergens: normalizeAllergens(JSON.parse(userRow.allergens_json || '[]')),
+          budget,
+          isEval: false,
+          createdAt: '',
+        })
+      : null;
+
+    for (const fav of memory.favoriteDishes) {
+      const dishRow = await dbGet<{ name: string; description: string; diet: string; jain_friendly: number; allergens_json: string; available: number }>(
+        'SELECT name, description, diet, jain_friendly, allergens_json, available FROM dishes WHERE id = $1',
+        [fav.dishId]
+      );
+      if (!dishRow || Number(dishRow.available) !== 1) continue;
+      if (effectiveUser) {
+        const check = evaluateDishGuardrails(effectiveUser, {
+          name: dishRow.name,
+          description: dishRow.description,
+          diet: dishRow.diet as Diet,
+          jainFriendly: Number(dishRow.jain_friendly) === 1,
+          allergens: normalizeAllergens(JSON.parse(dishRow.allergens_json || '[]')),
+        });
+        if (!check.allowed) continue;
+      }
+      suggestions.push({
+        id: 'memory-usual',
+        label: `Your usual from ${fav.restaurantName.split('—')[0].trim()}`,
+        prompt: `Order ${fav.dishName} from ${fav.restaurantName}`,
+        tag: 'Memory',
+        reason: `Ordered ${fav.count}x before`,
+      });
+      break;
+    }
   }
 
   // Time-of-day + simulated weather awareness
