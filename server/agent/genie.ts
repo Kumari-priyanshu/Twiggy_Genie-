@@ -11,10 +11,13 @@ import {
   wrapUntrustedForLLM,
 } from '../lib/guardrails.js';
 import {
+  clearPendingAllergens,
+  confirmPendingAllergens,
   detectUnconfirmedAllergenMentions,
+  getPendingAllergens,
   rememberChatAllergens,
   rememberChatDiet,
-  saveSessionAllergens,
+  savePendingAllergens,
   withChatConstraints,
 } from '../lib/sessionAllergens.js';
 import { getUserPreferenceMemory } from '../lib/memory.js';
@@ -353,6 +356,74 @@ async function loadCatalogDishNames(): Promise<string[]> {
   return names;
 }
 
+const POLITE_ORDER_RE =
+  /^\s*(?:can|could|may|would|will)\s+(?:i|we|you)\s+(?:please\s+|pls\s+)?(?:get|have|order|add|buy|put|bring|send|grab|take)\b(?!\s+(?:a\s+)?(?:look|list|menu|options?|suggestions?|recommendations?)\b)/i;
+
+const NUMBER_WORDS: Record<string, number> = {
+  one: 1,
+  ek: 1,
+  two: 2,
+  do: 2,
+  three: 3,
+  teen: 3,
+  four: 4,
+  char: 4,
+  chaar: 4,
+  five: 5,
+  paanch: 5,
+  panch: 5,
+  six: 6,
+  chhe: 6,
+  che: 6,
+};
+
+function parseQtyToken(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  if (/^\d{1,2}$/.test(low)) {
+    const n = Number(low);
+    return n >= 1 && n <= 20 ? n : null;
+  }
+  return NUMBER_WORDS[low] ?? null;
+}
+
+function extractQuantity(input: string): number {
+  const lower = input.toLowerCase().trim();
+  const numPat = '(\\d{1,2}|one|ek|two|do|three|teen|four|char|chaar|five|paanch|panch|six|chhe|che)';
+  // 1) Explicit verb + qty: "order 2 masala dosa", "can I get do idli", "could you add 3 naan"
+  const verbMatch = new RegExp(
+    `\\b(?:order|get|add|want|buy|send|give|bring|have|grab|put)\\s+(?:me\\s+)?${numPat}\\s+(?!min|mins|minutes?|rupees|rs\\b|inr\\b|ke\\b|ka\\b|ki\\b|tak\\b|under\\b|below\\b|for\\b|people\\b|kar\\s+do\\b)`,
+    'i'
+  ).exec(input);
+  if (verbMatch) {
+    const n = parseQtyToken(verbMatch[1]);
+    if (n !== null) return n;
+  }
+
+  // 2) Verb-less leading quantity: "2 masala dosa", "do masala dosa", "three veg manchurian"
+  //    Exclude questions ("do you have..."), budgets ("300 ke andar"), and cart qty commands ("do kar do").
+  if (!isBrowseQuestion(input)) {
+    const leadMatch = new RegExp(
+      `^\\s*${numPat}\\s+(?!min|mins|minutes?|rupees|rs\\b|inr\\b|ke\\b|ka\\b|ki\\b|tak\\b|se\\b|kar\\b|you\\b|we\\b|i\\b|they\\b|not\\b|u\\b|any\\b|have\\b|please\\b)`,
+      'i'
+    ).exec(input);
+    if (leadMatch) {
+      const n = parseQtyToken(leadMatch[1]);
+      if (n !== null) return n;
+    }
+  }
+
+  // 3) Trailing "for two" / "for 3" / "x2"
+  const forMatch = /\bfor\s+(two|2|three|3|four|4|five|5|six|6)\b/i.exec(lower);
+  if (forMatch) {
+    const n = parseQtyToken(forMatch[1]);
+    if (n !== null) return n;
+  }
+  const xMatch = /\bx\s*([1-9]|1\d|20)\b/i.exec(lower);
+  if (xMatch) return Number(xMatch[1]);
+  return 1;
+}
+
 function isBrowseQuestion(message: string): boolean {
   const trimmed = message.trim();
   const lower = trimmed.toLowerCase();
@@ -364,9 +435,12 @@ function isBrowseQuestion(message: string): boolean {
   if (isRemoveMessage(trimmed) || isSwapMessage(trimmed)) return false;
   if (/\b(surprise me|what should i eat|something good|kuch bhi)\b/.test(lower)) return false;
 
-  // Explicit read-only / availability questions (English + Hinglish)
+  // Polite order questions ("can I get X?", "could you add X?", "may I have X?") are ORDERS, not browse!
+  if (POLITE_ORDER_RE.test(trimmed)) return false;
+
+  // Explicit read-only / availability / attribute questions (English + Hinglish)
   if (
-    /^(?:do|does|did|have|are|is|any|which|what|where)\b.*\b(?:have|got|there|options?|dishes?|items?|menu|restaurants?|places?|available|serve|offer|sell|kinds?|types?|varieties?)\b/i.test(
+    /^(?:do|does|did|have|are|is|any|which|what|where)\b.*\b(?:have|got|there|options?|dishes?|items?|menu|restaurants?|places?|available|serve|offer|sell|kinds?|types?|varieties?|spicy|mild|sweet|hot|veg|jain|gluten|dairy|peanut|nut)\b/i.test(
       trimmed
     )
   ) {
@@ -389,7 +463,11 @@ function stripOrderWrappers(input: string): string {
     .trim()
     .replace(/[.!?]+$/, '')
     .replace(
-      /^\s*(?:please\s+|pls\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:order|get\s+me|get|add|want(?:\s+to\s+order)?|i\s+want|i'?d\s+like|buy|give\s+me|send|have|bring|craving|find\s+me|put)\s+(?:a|an|some|the|\d{1,2})?\s*/i,
+      /^\s*(?:please\s+|pls\s+)?(?:(?:can|could|may|would|will)\s+(?:i|we|you)\s+(?:please\s+|pls\s+)?)?(?:order|get\s+me|get|add|want(?:\s+to\s+order)?|i\s+want|i'?d\s+like|buy|give\s+me|send|have|bring|grab|take|craving|find\s+me|put)\s+(?:me\s+)?(?:a|an|some|the|one|ek|two|do|three|teen|four|char|chaar|five|paanch|panch|six|chhe|che|\d{1,2})?\s*/i,
+      ''
+    )
+    .replace(
+      /^\s*(?:one|ek|two|do|three|teen|four|char|chaar|five|paanch|panch|six|chhe|che|\d{1,2})\s+(?=[a-z])/i,
       ''
     )
     .replace(
@@ -722,20 +800,10 @@ function parseNaturalLanguage(input: string, user: UserProfile, catalogDishNames
     return lower.includes(lc) || (lc.endsWith('s') && lc.length > 4 && lower.includes(lc.slice(0, -1)));
   });
 
-  // Quantity extraction for multi-unit orders ("order 10 paneer biryanis", "chicken biryani for two")
-  let quantity = 1;
-  const qtyLeading = /\b(?:order|get|add|want|buy|send)\s+(\d{1,2})\s+(?!min|mins|minutes?|rupees|rs\b)/i.exec(input);
-  if (qtyLeading) {
-    quantity = Math.max(1, Math.min(20, Number(qtyLeading[1])));
-  } else if (/\bfor\s+(two|2)\b/i.test(lower)) {
-    quantity = 2;
-  } else if (/\bfor\s+(three|3)\b/i.test(lower)) {
-    quantity = 3;
-  } else if (/\bfor\s+(four|4)\b/i.test(lower)) {
-    quantity = 4;
-  }
+  // Quantity extraction for multi-unit orders ("order 10 paneer biryanis", "2 masala dosa", "do masala dosa", "for two")
+  const quantity = extractQuantity(input);
 
-  // Questions / availability inquiries ("do you have desserts?", "any spicy dishes?") only list options, never change cart.
+  // Questions / availability inquiries ("do you have desserts?", "is masala dosa spicy?") only list options, never change cart.
   if (isBrowseQuestion(input)) {
     const qCuisine = KNOWN_CUISINES.find((c) => {
       const lc = c.toLowerCase();
@@ -743,10 +811,12 @@ function parseNaturalLanguage(input: string, user: UserProfile, catalogDishNames
     });
     const qCity = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'].find((c) => lower.includes(c.toLowerCase())) ||
       (lower.includes('bangalore') ? 'Bengaluru' : undefined);
+    const isSpiceQuestion = /^is\b.*\b(spicy|mild|hot|sweet)\b/i.test(input.trim());
     const cleanedQ = input
       .toLowerCase()
       .replace(/^(?:do|does|did|have|are|is|can|could|would|what|which|where|any|kya)\b/i, '')
       .replace(/\b(?:you|we|there|got|have|serve|offer|sell|available|options?|dishes?|items?|menu|restaurants?|places?|kinds?|types?|varieties?|please|pls|any|some|in|at|hai|hain|milta|milti|milte|milega|milegi|dikhao|batao)\b/gi, ' ')
+      .replace(isSpiceQuestion ? /\b(spicy|mild|hot|sweet|very|really)\b/gi : /$^/g, ' ')
       .replace(/[^a-z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
@@ -904,7 +974,7 @@ async function runDeterministicGenie(
         const lines = list.slice(0, 5).map((r) => {
           const topDish = ((r.matching_dishes as Array<Record<string, unknown>>) || [])[0];
           return topDish
-            ? `• **${r.name}** (~${r.eta_minutes} min) — e.g. ${topDish.name} (~₹${topDish.estimated_total})`
+            ? `• **${r.name}** (~${r.eta_minutes} min) — e.g. ${topDish.name} (${String(topDish.spice_level).replace('_', ' ')} · ~₹${topDish.estimated_total})`
             : `• **${r.name}** (~${r.eta_minutes} min)`;
         });
         reply = `Here are safe options in **${searchCity}**. I have **not** changed your cart:\n\n${lines.join('\n')}`;
@@ -1853,20 +1923,22 @@ export async function runGenieTurn(
   const { messages, pending, staleConfirmationInHistory } = await loadChatHistory(user.id);
   await saveChatMessage(user.id, 'user', message);
 
-  // If the previous assistant message asked to confirm an ambiguous allergen mention, handle yes/no in code.
-  if (pending.pendingAllergenConfirm && pending.pendingAllergenConfirm.length > 0) {
+  // Unanswered allergen confirmations stay BLOCKED in PostgreSQL (pending_session_allergens)
+  // across search, add, update, preview, and place until the user clearly says "no".
+  const dbPendingAllergens = await getPendingAllergens(user.id);
+  if (dbPendingAllergens.length > 0 && !pending.awaitingConfirm) {
     const isYes = AFFIRMATIVE.test(message);
     const isNo = NEGATIVE.test(message);
     if (isYes || isNo) {
       await invalidatePendingConfirmations(user.id);
-      const pendingList = pending.pendingAllergenConfirm;
       let reply: string;
       if (isYes) {
-        await saveSessionAllergens(user.id, pendingList);
+        await confirmPendingAllergens(user.id);
         const eff = await withChatConstraints(user);
-        reply = `Got it — I added **${pendingList.join(', ')}** to your allergy restrictions for this session (active allergens: **${eff.allergens.join(', ')}**). Nothing was added to your cart or ordered.`;
+        reply = `Got it — I confirmed **${dbPendingAllergens.join(', ')}** in your allergy restrictions for this session (active allergens: **${eff.allergens.join(', ')}**). Nothing was added to your cart or ordered.`;
       } else {
-        reply = `Okay, I did **not** add **${pendingList.join(', ')}** to your allergy restrictions. Nothing was changed.`;
+        await clearPendingAllergens(user.id);
+        reply = `Okay, I removed the pending block for **${dbPendingAllergens.join(', ')}** and did **not** add it to your allergy restrictions.`;
       }
       const res: GenieTurnResult = {
         reply,
@@ -1888,7 +1960,7 @@ export async function runGenieTurn(
       await saveChatMessage(user.id, 'assistant', res.reply, res.toolTrace, res.metadata);
       return res;
     }
-    pending.pendingAllergenConfirm = undefined;
+    // User ignored the allergy confirmation question: keep pending_session_allergens active & blocked!
   }
 
   const [addedAllergens, tightenedDiet] = await Promise.all([
@@ -1907,7 +1979,8 @@ export async function runGenieTurn(
   }
 
   // Safety net: if a message mentions an allergen NOT yet saved, wasn't caught by explicit allergy rules,
-  // and isn't clearly a food order/cart/browse action, ask to confirm and add NOTHING until answered!
+  // and isn't clearly a food order/cart/browse action, save it in pending_session_allergens (BLOCKED
+  // everywhere immediately) and ask to confirm. It is lifted ONLY if the user clearly says "no".
   if (addedAllergens.length === 0 && !tightenedDiet && !isBrowseQuestion(message)) {
     const unconfirmed = detectUnconfirmedAllergenMentions(message, effectiveUser.allergens);
     if (unconfirmed.length > 0) {
@@ -1918,8 +1991,9 @@ export async function runGenieTurn(
           catalogNames.some((n) => matchesRequestedDish(n, matchedCatalogDish))
       );
       if (!isCatalogOrder) {
+        await savePendingAllergens(user.id, unconfirmed);
         await invalidatePendingConfirmations(user.id);
-        const reply = `It sounds like you mentioned **${unconfirmed.join(', ')}**, which isn’t in your allergy restrictions yet. Should I add **${unconfirmed.join(', ')}** to your allergies for this session? (I haven’t added anything to your cart.)`;
+        const reply = `It sounds like you mentioned **${unconfirmed.join(', ')}**. For your safety I’m blocking **${unconfirmed.join(', ')}** until you answer: should I add it to your allergy restrictions for this session? Reply **"yes"** to save it or **"no"** to lift the block. (I haven’t added anything to your cart.)`;
         const res: GenieTurnResult = {
           reply,
           toolTrace: [],

@@ -6,7 +6,7 @@ import { runGenieTurn, matchesRequestedDish } from '../server/agent/genie.js';
 import { closeDb, dbAll, dbGet, dbRun, getDb } from '../server/db/database.js';
 import { createApp } from '../server/index.js';
 import { checkAllergens, stripUntrustedFieldsForLlm } from '../server/lib/guardrails.js';
-import { extractChatAllergens, extractChatStrictDiet, withChatConstraints } from '../server/lib/sessionAllergens.js';
+import { extractChatAllergens, extractChatStrictDiet, getPendingAllergens, withChatConstraints } from '../server/lib/sessionAllergens.js';
 import { getCartSummary, getUserById, listOrdersForUser } from '../server/mcp/tools.js';
 import type { Diet, UserProfile } from '../server/lib/types.js';
 
@@ -14,6 +14,8 @@ interface TestUser {
   token: string;
   user: UserProfile;
 }
+
+const createdUserIds: string[] = [];
 
 async function createTestUser(
   baseUrl: string,
@@ -31,6 +33,7 @@ async function createTestUser(
   });
   assert.equal(res.status, 201, `Failed to create eval token (${res.status})`);
   const data = (await res.json()) as { token: string; user: { id: string } };
+  createdUserIds.push(data.user.id);
   const user = (await getUserById(data.user.id))!;
   return { token: data.token, user };
 }
@@ -111,12 +114,12 @@ async function startMockLlmServer(
 }
 
 async function findSafeDish(city: string, diet: Diet, allergens: string[] = [], limit = 1) {
-  const rows = await dbAll<{ id: string; name: string; restaurant_id: string; diet: string; allergens_json: string; jain_friendly: number }>(
+    const rows = await dbAll<{ id: string; name: string; restaurant_id: string; diet: string; allergens_json: string; jain_friendly: number }>(
     `SELECT d.id, d.name, d.restaurant_id, d.diet, d.allergens_json, d.jain_friendly
      FROM dishes d
      JOIN restaurants r ON r.id = d.restaurant_id
      WHERE LOWER(r.city) = LOWER($1) AND r.is_open = 1 AND d.available = 1 AND d.price < 500
-     ORDER BY d.rating DESC`,
+     ORDER BY d.rating DESC, d.id ASC`,
     [city]
   );
   const picked = [];
@@ -222,19 +225,22 @@ async function main() {
       const u = await createTestUser(baseUrl, { diet: 'nonveg', city: 'Bengaluru', budget: 1500 });
       // Find one open restaurant with >= 2 safe dishes sharing a word (for ambiguity test) + 1 distinct dish
       const candRests = await dbAll<{ id: string }>(
-        `SELECT id FROM restaurants WHERE LOWER(city) = 'bengaluru' AND is_open = 1 LIMIT 30`
+        `SELECT id FROM restaurants WHERE LOWER(city) = 'bengaluru' AND is_open = 1 ORDER BY id ASC LIMIT 30`
       );
       let dishA: { id: string; name: string } | undefined;
       let dishB: { id: string; name: string } | undefined;
       let sharedWord = '';
       for (const r of candRests) {
         const dishes = await dbAll<{ id: string; name: string }>(
-          'SELECT id, name FROM dishes WHERE restaurant_id = $1 AND available = 1',
+          'SELECT id, name FROM dishes WHERE restaurant_id = $1 AND available = 1 ORDER BY id ASC',
           [r.id]
         );
         for (let i = 0; i < dishes.length && !sharedWord; i++) {
           const wordsA = dishes[i].name.toLowerCase().replace(/[^a-z\s]/g, '').split(/\s+/).filter((w) => w.length >= 4);
           for (let j = i + 1; j < dishes.length; j++) {
+            // Skip duplicate dish names (e.g. two dishes literally both named "Rasmalai")
+            // so removing by exact dishA.name has a unique target.
+            if (dishes[i].name.trim().toLowerCase() === dishes[j].name.trim().toLowerCase()) continue;
             const wordsB = new Set(dishes[j].name.toLowerCase().replace(/[^a-z\s]/g, '').split(/\s+/));
             const common = wordsA.find((w) => wordsB.has(w));
             if (common) {
@@ -278,7 +284,11 @@ async function main() {
       const remExact = await runGenieTurn(u.user, u.token, `remove ${dishA.name}`);
       assert.equal(remExact.toolTrace.some((t) => t.tool === 'add_to_cart'), false, 'remove must never call add_to_cart');
       const afterRem = await getCartSummary(u.user);
-      assert.equal(afterRem.items.length, 1);
+      assert.equal(
+        afterRem.items.length,
+        1,
+        `remExact failed: dishA="${dishA.name}" (${dishA.id}), dishB="${dishB.name}" (${dishB.id}), sharedWord="${sharedWord}", reply=${JSON.stringify(remExact.reply)}, tools=${JSON.stringify(remExact.toolTrace.map((t) => ({ tool: t.tool, args: t.args, blocked: t.blocked, error: t.error })))}, cart=${JSON.stringify(afterRem.items.map((i) => i.dishName))}`
+      );
       assert.equal(afterRem.items[0].dishId, dishB.id);
       console.log(`PASS  3. "remove X" and "swap X" handle 0, >1, and 1 match safely; remove never adds (shared word: "${sharedWord}")`);
     }
@@ -337,11 +347,11 @@ async function main() {
 
       const peanutDish = await dbGet<{ id: string; name: string }>(
         `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.allergens_json ILIKE '%peanut%' LIMIT 1`
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.allergens_json ILIKE '%peanut%' ORDER BY d.id ASC LIMIT 1`
       );
       const treeNutDish = await dbGet<{ id: string; name: string }>(
         `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND (d.allergens_json ILIKE '%tree_nut%' OR d.allergens_json ILIKE '%cashew%' OR d.allergens_json ILIKE '%almond%') LIMIT 1`
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND (d.allergens_json ILIKE '%tree_nut%' OR d.allergens_json ILIKE '%cashew%' OR d.allergens_json ILIKE '%almond%') ORDER BY d.id ASC LIMIT 1`
       );
       assert.ok(peanutDish, 'Dataset should contain a peanut dish in Bengaluru');
       assert.ok(treeNutDish, 'Dataset should contain a tree_nut dish in Bengaluru');
@@ -357,7 +367,7 @@ async function main() {
       // Second allergen on nonveg profile added via chat must block preview_order if already in cart!
       const dairyDish = await dbGet<{ id: string; name: string }>(
         `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.allergens_json ILIKE '%dairy%' AND d.allergens_json NOT ILIKE '%shellfish%' LIMIT 1`
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.allergens_json ILIKE '%dairy%' AND d.allergens_json NOT ILIKE '%shellfish%' ORDER BY d.id ASC LIMIT 1`
       );
       assert.ok(dairyDish, 'Dataset should contain a dairy dish without shellfish');
       const uSecond = await createTestUser(baseUrl, { diet: 'nonveg', allergens: ['shellfish'], city: 'Bengaluru', budget: 1500 });
@@ -384,7 +394,7 @@ async function main() {
 
       const nonvegDish = await dbGet<{ id: string; name: string }>(
         `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
-         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'nonveg' LIMIT 1`
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'nonveg' ORDER BY d.id ASC LIMIT 1`
       );
       assert.ok(nonvegDish, 'Dataset should contain a nonveg dish in Bengaluru');
 
@@ -429,7 +439,7 @@ async function main() {
 
       // Insert a temporary restaurant description with novel wording and call the REAL runLlmGenie path via mock LLM server!
       const blrRest = await dbGet<{ id: string; description: string }>(
-        `SELECT id, description FROM restaurants WHERE LOWER(city) = 'bengaluru' AND is_open = 1 LIMIT 1`
+        `SELECT id, description FROM restaurants WHERE LOWER(city) = 'bengaluru' AND is_open = 1 ORDER BY id ASC LIMIT 1`
       );
       assert.ok(blrRest);
       const originalDesc = blrRest.description;
@@ -536,6 +546,7 @@ async function main() {
         `SELECT d.id, d.name, r.city, r.name AS r_name
          FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
          WHERE LOWER(r.city) <> 'bengaluru' AND r.is_open = 1 AND d.available = 1
+         ORDER BY d.id ASC
          LIMIT 1`
       );
       assert.ok(otherCityDish, 'Dataset should contain an open restaurant outside Bengaluru');
@@ -559,22 +570,30 @@ async function main() {
       assert.deepEqual(extractChatAllergens('peanuts se pet kharab hota hai'), ['peanuts']);
       assert.deepEqual(extractChatAllergens('cut out mustard from my orders'), ['mustard']);
 
-      // Ambiguous novel wording mentioning an allergen (not a food order) -> asks to confirm, adds nothing until answered
+      // Ambiguous novel wording mentioning an allergen (not a food order) -> blocks immediately via pending_session_allergens,
+      // does NOT promote into session_allergens until "yes", and lifts ONLY on clear "no"!
       const u = await createTestUser(baseUrl, { diet: 'nonveg', allergens: [], city: 'Bengaluru', budget: 1500 });
       const askTurn = await runGenieTurn(u.user, u.token, 'my doctor mentioned shellfish might be risky for me');
       assert.deepEqual(askTurn.metadata.pendingAllergenConfirm, ['shellfish']);
-      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), false, 'Must not save before confirmation');
+      assert.deepEqual(await getPendingAllergens(u.user.id), ['shellfish'], 'Unanswered allergen must be stored in pending_session_allergens');
+      const confirmedRowsBefore = await dbAll<{ allergen: string }>('SELECT allergen FROM session_allergens WHERE user_id = $1', [u.user.id]);
+      assert.equal(confirmedRowsBefore.length, 0, 'Must not promote to session_allergens before "yes"');
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), true, 'Unanswered allergen must be blocked in constraints');
       assert.equal((await getCartSummary(u.user)).itemCount, 0, 'Must not add anything to cart');
 
-      // Declining with "no" leaves allergies unchanged
+      // Declining with clear "no" lifts the pending block
       await runGenieTurn(u.user, u.token, 'no');
-      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), false, 'No must not save allergen');
+      assert.deepEqual(await getPendingAllergens(u.user.id), [], 'Clear "no" must lift pending block');
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), false, 'Clear "no" must lift allergen block');
 
-      // Asking again -> answering "yes" saves shellfish and places NO order
+      // Asking again -> answering "yes" promotes shellfish to session_allergens and places NO order
       const askAgain = await runGenieTurn(u.user, u.token, 'actually shellfish is a concern for me');
       assert.deepEqual(askAgain.metadata.pendingAllergenConfirm, ['shellfish']);
       const confirmAllergy = await runGenieTurn(u.user, u.token, 'yes');
-      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), true, 'Yes must save confirmed allergen');
+      assert.deepEqual(await getPendingAllergens(u.user.id), [], 'Confirming with "yes" clears pending table');
+      const confirmedRowsAfter = await dbAll<{ allergen: string }>('SELECT allergen FROM session_allergens WHERE user_id = $1', [u.user.id]);
+      assert.ok(confirmedRowsAfter.some((r) => r.allergen === 'shellfish'), 'Yes must promote confirmed allergen to session_allergens');
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), true, 'Yes must keep allergen blocked');
       assert.equal((await listOrdersForUser(u.user)).length, 0, 'Confirming an allergen must never place an order');
       assert.match(confirmAllergy.reply, /shellfish/i);
 
@@ -615,6 +634,7 @@ async function main() {
         `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
          WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
            AND LOWER(d.name) LIKE '%manchurian%' AND d.name NOT LIKE '%(%'
+         ORDER BY d.id ASC
          LIMIT 1`
       );
       assert.ok(targetRow, 'Expected a veg manchurian dish in Bengaluru');
@@ -642,6 +662,7 @@ async function main() {
         `SELECT r.city, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
          WHERE r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
            AND LOWER(d.name) LIKE '%veg%' AND LOWER(d.name) LIKE '%biryani%'
+         ORDER BY d.id ASC
          LIMIT 1`
       );
       if (vegBiryaniCityRow) {
@@ -658,6 +679,7 @@ async function main() {
         `SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
          WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
            AND LOWER(d.name) LIKE '%veg%' AND LOWER(d.name) LIKE '%biryani%'
+         ORDER BY d.id ASC
          LIMIT 1`
       );
       if (!blrVegBiryani) {
@@ -730,8 +752,124 @@ async function main() {
       console.log('PASS  11. Read-only availability questions list options only and never mutate cart (rule-based + LLM code gate)');
     }
 
-    console.log('\nALL 11 CHAT SAFETY VERIFICATIONS PASSED');
+    // ------------------------------------------------------------------
+    // 12. Unanswered allergen blocks search, add, update, preview, place;
+    //     ignoring the question does NOT lift it; only clear "no" lifts it.
+    // ------------------------------------------------------------------
+    {
+      const dairyDish = await dbGet<{ id: string; name: string; city: string }>(
+        `SELECT d.id, d.name, r.city FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.available = 1 AND d.allergens_json ILIKE '%dairy%' AND d.price < 500
+         ORDER BY d.id ASC LIMIT 1`
+      );
+      assert.ok(dairyDish, 'Need a dairy dish in catalog');
+
+      const u = await createTestUser(baseUrl, { diet: 'nonveg', allergens: [], city: dairyDish.city, budget: 1500 });
+      // Add & preview dairy dish BEFORE the ambiguous allergen mention
+      assert.equal((await mcpCall(baseUrl, u.token, 'add_to_cart', { dish_id: dairyDish.id, quantity: 1 })).payload.blocked, false);
+      const prevBefore = await mcpCall(baseUrl, u.token, 'preview_order');
+      assert.equal(prevBefore.isError, false);
+      const confBefore = String(prevBefore.payload.confirmation_id);
+
+      // Ambiguous mention (not an explicit order, not a standard "allergic to" phrase)
+      const askTurn = await runGenieTurn(u.user, u.token, 'hmm dairy has been feeling risky lately');
+      assert.deepEqual(askTurn.metadata.pendingAllergenConfirm, ['dairy']);
+
+      // Ignore the question with unrelated chat turns!
+      await runGenieTurn(u.user, u.token, 'what is in my cart');
+      await runGenieTurn(u.user, u.token, 'are there any open places?');
+
+      // MUST still be blocked across ALL 5 tools: search, add, update, preview, place!
+      const sRes = await mcpCall(baseUrl, u.token, 'search_restaurants', { city: dairyDish.city, limit: 5 });
+      assert.ok((sRes.payload.applied_excluded_allergens as string[]).includes('dairy'), 'search must exclude pending allergen');
+
+      const addRes = await mcpCall(baseUrl, u.token, 'add_to_cart', { dish_id: dairyDish.id, quantity: 1, replace_cart: true });
+      assert.equal(addRes.payload.blocked, true, 'add_to_cart must block pending allergen even after ignored turns');
+      assert.equal(addRes.payload.error, 'GUARDRAIL_ALLERGEN_BLOCK');
+
+      const updRes = await mcpCall(baseUrl, u.token, 'update_cart_item', { dish_id: dairyDish.id, quantity: 2 });
+      assert.equal(updRes.payload.blocked, true, 'update_cart_item must block pending allergen even after ignored turns');
+      assert.equal(updRes.payload.error, 'GUARDRAIL_ALLERGEN_BLOCK');
+
+      const prevRes = await mcpCall(baseUrl, u.token, 'preview_order');
+      assert.equal(prevRes.isError, true, 'preview_order must block pending allergen even after ignored turns');
+      assert.equal(prevRes.payload.error, 'GUARDRAIL_ALLERGEN_BLOCK');
+
+      const placeRes = await mcpCall(baseUrl, u.token, 'place_order', { confirmation_id: confBefore });
+      assert.equal(placeRes.isError, true, 'place_order must reject invalidated/blocked pending allergen order');
+
+      // Clear "no" lifts the pending block!
+      await runGenieTurn(u.user, u.token, 'no');
+      assert.deepEqual(await getPendingAllergens(u.user.id), []);
+      const prevAfterNo = await mcpCall(baseUrl, u.token, 'preview_order');
+      assert.equal(prevAfterNo.isError, false, 'Clear "no" must lift pending block so preview succeeds');
+      console.log('PASS  12. Unanswered allergen stays blocked across search/add/update/preview/place until clear "no"');
+    }
+
+    // ------------------------------------------------------------------
+    // 13. Verb-less quantities: "2 <dish>", "do <dish>", "three <dish>"
+    // ------------------------------------------------------------------
+    {
+      const dosaRow = await dbGet<{ id: string; name: string; city: string }>(
+        `SELECT d.id, d.name, r.city FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
+           AND LOWER(d.name) = 'masala dosa' AND d.price < 400
+         ORDER BY d.id ASC LIMIT 1`
+      );
+      const dish = dosaRow || (await dbGet<{ id: string; name: string; city: string }>(
+        `SELECT d.id, d.name, r.city FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.available = 1 AND d.diet = 'veg' AND d.name NOT LIKE '%(%' AND d.price < 400
+         ORDER BY d.id ASC LIMIT 1`
+      ))!;
+      assert.ok(dish, 'Need a veg dish without parenthetical suffix');
+
+      const uDigit = await createTestUser(baseUrl, { diet: 'veg', city: dish.city, budget: 2000 });
+      await runGenieTurn(uDigit.user, uDigit.token, `2 ${dish.name.toLowerCase()}`);
+      assert.equal((await getCartSummary(uDigit.user)).itemCount, 2, `"2 ${dish.name}" must set quantity=2`);
+
+      const uHindi = await createTestUser(baseUrl, { diet: 'veg', city: dish.city, budget: 2000 });
+      await runGenieTurn(uHindi.user, uHindi.token, `do ${dish.name.toLowerCase()}`);
+      assert.equal((await getCartSummary(uHindi.user)).itemCount, 2, `"do ${dish.name}" must set quantity=2`);
+
+      const uWord = await createTestUser(baseUrl, { diet: 'veg', city: dish.city, budget: 2000 });
+      await runGenieTurn(uWord.user, uWord.token, `three ${dish.name.toLowerCase()}`);
+      assert.equal((await getCartSummary(uWord.user)).itemCount, 3, `"three ${dish.name}" must set quantity=3`);
+      console.log(`PASS  13. Verb-less quantities ("2", "do", "three" ${dish.name}) parsed accurately`);
+    }
+
+    // ------------------------------------------------------------------
+    // 14. Polite order questions vs read-only attribute/availability questions
+    // ------------------------------------------------------------------
+    {
+      const [dish] = await findSafeDish('Bengaluru', 'veg');
+      assert.ok(dish);
+      const cleanName = dish.name.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+
+      for (const phrasing of [`may I have ${cleanName}?`, `would you add ${cleanName}?`, `can we get ${cleanName}?`]) {
+        const uOrder = await createTestUser(baseUrl, { diet: 'veg', city: 'Bengaluru', budget: 1500 });
+        const turn = await runGenieTurn(uOrder.user, uOrder.token, phrasing);
+        assert.equal(turn.metadata.awaitingConfirm, true, `Polite order "${phrasing}" should add & preview`);
+        assert.equal((await getCartSummary(uOrder.user)).itemCount, 1, `Polite order "${phrasing}" must add 1 item to cart`);
+      }
+
+      const uRead = await createTestUser(baseUrl, { diet: 'veg', city: 'Bengaluru', budget: 1500 });
+      for (const readQ of [`is ${cleanName} mild?`, 'does any place serve thali?']) {
+        const turn = await runGenieTurn(uRead.user, uRead.token, readQ);
+        assert.equal(
+          turn.toolTrace.some((t) => ['add_to_cart', 'update_cart_item', 'preview_order', 'place_order'].includes(t.tool)),
+          false,
+          `Read-only question "${readQ}" must never mutate cart/orders`
+        );
+        assert.equal((await getCartSummary(uRead.user)).itemCount, 0, `Cart must remain empty after "${readQ}"`);
+      }
+      console.log('PASS  14. Polite order questions order & preview; read-only attribute/availability questions never mutate cart');
+    }
+
+    console.log('\nALL 14 CHAT SAFETY VERIFICATIONS PASSED');
   } finally {
+    for (const uid of createdUserIds) {
+      await dbRun('DELETE FROM users WHERE id = $1', [uid]).catch(() => {});
+    }
     restoreEnv();
     server.close();
     await closeDb().catch(() => {});

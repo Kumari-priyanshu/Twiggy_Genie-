@@ -193,6 +193,9 @@ export function detectUnconfirmedAllergenMentions(message: string, alreadySavedA
   if (
     /^\s*(?:order|add|buy|get|give\s+me|put|remove|delete|drop|swap|replace|change|track|cancel|view|show|list|do\s+you\s+have|are\s+there|is\s+there|what(?:'?s|\s+is|\s+are)?\s+(?:in\s+my\s+cart|available|options?)|where\s+is\s+my\s+order|search|find)\b/i.test(
       trimmed
+    ) ||
+    /^\s*(?:can|could|may|would|will)\s+(?:i|we|you)\s+(?:please\s+|pls\s+)?(?:get|have|order|add|buy|put|bring|send|grab|take)\b/i.test(
+      trimmed
     )
   ) {
     return [];
@@ -232,6 +235,45 @@ export async function saveSessionAllergens(userId: string, allergens: string[]):
     if (count > 0) added.push(allergen);
   }
   return added;
+}
+
+/**
+ * Unanswered allergen confirmations are stored in pending_session_allergens and
+ * enforced in search, add, update, preview, and place until the user clearly says "no".
+ */
+export async function savePendingAllergens(userId: string, allergens: string[]): Promise<void> {
+  const normalized = normalizeAllergens(allergens);
+  for (const allergen of normalized) {
+    await dbRun(
+      'INSERT INTO pending_session_allergens (user_id, allergen) VALUES ($1, $2) ON CONFLICT (user_id, allergen) DO NOTHING',
+      [userId, allergen]
+    );
+  }
+}
+
+export async function getPendingAllergens(userId: string): Promise<string[]> {
+  const rows = await dbAll<{ allergen: string }>(
+    'SELECT allergen FROM pending_session_allergens WHERE user_id = $1 ORDER BY allergen ASC',
+    [userId]
+  );
+  return rows.map((r) => r.allergen);
+}
+
+export async function confirmPendingAllergens(userId: string): Promise<string[]> {
+  const pending = await getPendingAllergens(userId);
+  if (pending.length > 0) {
+    await saveSessionAllergens(userId, pending);
+    await dbRun('DELETE FROM pending_session_allergens WHERE user_id = $1', [userId]);
+  }
+  return pending;
+}
+
+export async function clearPendingAllergens(userId: string): Promise<string[]> {
+  const pending = await getPendingAllergens(userId);
+  if (pending.length > 0) {
+    await dbRun('DELETE FROM pending_session_allergens WHERE user_id = $1', [userId]);
+  }
+  return pending;
 }
 
 function mapDietWord(raw: string): Diet | null {
@@ -305,11 +347,16 @@ export async function rememberChatDiet(userId: string, baseDiet: Diet, message: 
 }
 
 export async function withChatConstraints(user: UserProfile): Promise<UserProfile> {
-  const [allergenRows, dietRow] = await Promise.all([
+  const [allergenRows, pendingRows, dietRow] = await Promise.all([
     dbAll<{ allergen: string }>('SELECT allergen FROM session_allergens WHERE user_id = $1', [user.id]),
+    dbAll<{ allergen: string }>('SELECT allergen FROM pending_session_allergens WHERE user_id = $1', [user.id]),
     dbGet<{ diet: string }>('SELECT diet FROM session_diets WHERE user_id = $1', [user.id]),
   ]);
-  const mergedAllergens = normalizeAllergens([...user.allergens, ...allergenRows.map((r) => r.allergen)]);
+  const mergedAllergens = normalizeAllergens([
+    ...user.allergens,
+    ...allergenRows.map((r) => r.allergen),
+    ...pendingRows.map((r) => r.allergen),
+  ]);
   const effectiveDiet = dietRow ? stricterDiet(user.diet, dietRow.diet as Diet) : user.diet;
   return { ...user, diet: effectiveDiet, allergens: mergedAllergens };
 }
@@ -320,5 +367,6 @@ export async function withChatAllergens(user: UserProfile): Promise<UserProfile>
 
 export async function clearChatAllergens(userId: string): Promise<void> {
   await dbRun('DELETE FROM session_allergens WHERE user_id = $1', [userId]);
+  await dbRun('DELETE FROM pending_session_allergens WHERE user_id = $1', [userId]);
   await dbRun('DELETE FROM session_diets WHERE user_id = $1', [userId]);
 }
