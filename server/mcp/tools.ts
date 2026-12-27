@@ -494,6 +494,7 @@ export async function addToCart(
   }
 
   return withTransaction(async (client) => {
+    await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     const dRow = await dbGet('SELECT * FROM dishes WHERE id = $1', [input.dishId], client);
     if (!dRow) {
       return { blocked: true, error: 'DISH_NOT_FOUND', message: `Dish ${input.dishId} not found.` };
@@ -599,6 +600,7 @@ export async function addToCart(
 export async function updateCartItem(user: UserProfile, input: { dishId: string; quantity: number }) {
   user = await withChatAllergens(user);
   return withTransaction(async (client) => {
+    await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     if (input.quantity <= 0) {
       await dbRun('DELETE FROM cart_items WHERE user_id = $1 AND dish_id = $2', [user.id, input.dishId], client);
     } else {
@@ -645,6 +647,7 @@ export async function updateCartItem(user: UserProfile, input: { dishId: string;
 
 export async function clearCart(user: UserProfile) {
   return withTransaction(async (client) => {
+    await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     await dbRun('DELETE FROM cart_items WHERE user_id = $1', [user.id], client);
     await dbRun('UPDATE confirmation_tokens SET used = 1 WHERE user_id = $1 AND used = 0', [user.id], client);
     return { cart: formatCartForMcp(await getCartSummary(user, client)) };
@@ -692,6 +695,7 @@ export async function previewOrder(user: UserProfile, input: { maxTotal?: number
   user = await withChatAllergens(user);
 
   return withTransaction(async (client) => {
+    await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     const cart = await getCartSummary(user, client);
     if (cart.items.length === 0) {
       return {
@@ -795,6 +799,7 @@ export async function placeOrder(
 
   let simOrderId: string | null = null;
   const result = await withTransaction(async (client) => {
+    await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     const tokenRow = await dbGet<{
       id: string;
       user_id: string;
