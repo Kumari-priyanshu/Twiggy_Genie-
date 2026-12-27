@@ -41,6 +41,7 @@ export interface ChatMessage {
     guardrailBlocks?: string[];
     clarified?: boolean;
     injectionDetected?: boolean;
+    streamingMode?: 'provider_sse' | 'simulated_word_split';
   };
   createdAt: string;
   streaming?: boolean;
