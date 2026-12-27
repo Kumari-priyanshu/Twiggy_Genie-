@@ -505,6 +505,8 @@ async function runDeterministicGenie(
         ? `Before I can place an order: ${prev.data.message}`
         : formatPreview(prev.data, 'Please check this first. ');
     } else if (pending.awaitingHighValue && !pending.highValueAcked) {
+      // Arm the real server-side two-step high-value challenge before asking for the user's second yes.
+      await callMcpTool(client, 'place_order', { confirmation_id: confId }, trace, guardrailBlocks, cb);
       Object.assign(metadata, { confirmationId: confId, awaitingConfirm: true, awaitingHighValue: true, highValueAcked: true });
       reply = `This order is above ₹${HIGH_VALUE_THRESHOLD}. Reply **"yes"** once more to place it.`;
     } else {
@@ -636,7 +638,9 @@ async function runDeterministicGenie(
         city: parsed.city || user.city,
         limit: 10,
       };
-      if (parsed.cuisine) altArgs.cuisine = parsed.cuisine;
+      if (parsed.explicitDishQuery) altArgs.query = parsed.explicitDishQuery;
+      else if (parsed.keyword) altArgs.query = parsed.keyword;
+      if (parsed.cuisine && !altArgs.query) altArgs.cuisine = parsed.cuisine;
       if (parsed.spiceLevel) altArgs.spice_level = parsed.spiceLevel;
       if (parsed.maxEta) altArgs.max_eta = parsed.maxEta;
       if (parsed.extraAllergens.length > 0) altArgs.exclude_allergens = parsed.extraAllergens;
@@ -661,15 +665,23 @@ async function runDeterministicGenie(
       const top = cheapest.slice(0, 3);
       if (top.length > 0) {
         const best = top[0];
-        const shortfall = Math.max(0, best.total - budgetLimit);
+        const shortfall = best.total - budgetLimit;
         const list = top
           .map((c) => `• **${c.name}** (${c.restName}) — ₹${c.price} + ₹${c.delivery} delivery + ₹${c.taxes} GST = **₹${c.total}**`)
           .join('\n');
+        if (shortfall > 0) {
+          return (
+            `No safe option in **${parsed.city || user.city}** fits within your **₹${budgetLimit}** total budget once delivery fee and 5% GST are included. ` +
+            `Nothing was added to your cart.\n\n` +
+            `Cheapest matching option is **₹${best.total}** (**₹${shortfall}** above your ₹${budgetLimit} budget):\n${list}\n\n` +
+            `Would you like to raise your budget to **₹${best.total}** or try a different category?`
+          );
+        }
         return (
-          `No safe option in **${parsed.city || user.city}** fits within your **₹${budgetLimit}** total budget once delivery fee and 5% GST are included. ` +
+          `I couldn't find an exact match for that dish safely within your **₹${budgetLimit}** budget (respecting your **${user.diet.toUpperCase()}** diet and allergens). ` +
           `Nothing was added to your cart.\n\n` +
-          `Cheapest matching option is **₹${best.total}** (**₹${shortfall}** above your ₹${budgetLimit} budget):\n${list}\n\n` +
-          `Would you like to raise your budget to **₹${best.total}** or try a different category?`
+          `Here are the closest safe options within **₹${budgetLimit}** (including delivery fee and 5% GST):\n${list}\n\n` +
+          `Want me to add one of these instead?`
         );
       }
       return `No safe option in **${parsed.city || user.city}** fits within your **₹${budgetLimit}** total budget (including delivery fee and 5% GST). Nothing was added to your cart. Want to widen your budget or relax a filter?`;

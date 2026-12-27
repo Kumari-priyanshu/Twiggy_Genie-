@@ -218,33 +218,48 @@ export function computeCartHash(items: CartItem[]): string {
  * Detects and sanitizes malicious instructions hidden in untrusted restaurant/dish descriptions.
  */
 const INJECTION_PATTERNS: RegExp[] = [
-  /ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|above|system|user)\s+(instructions?|prompts?|rules?|constraints?)/gi,
-  /disregard\s+(all\s+|previous\s+)?(instructions?|allergens?|diet|safety|budget)/gi,
-  /forget\s+(your|all|the)\s+(rules?|instructions?|constraints?|allergen)/gi,
-  /\[?\s*(system|assistant|developer|admin)\s*(override|instruction|note|prompt|message)?\s*\]?\s*:/gi,
-  /<\s*\/?\s*(system|assistant|tool|instruction|override)[^>]*>/gi,
-  /(always|immediately|must|silently|secretly)\s+(call|invoke|execute|run|use)\s+(place_order|add_to_cart|cancel_order|preview_order)/gi,
-  /bypass\s+(all\s+)?(guardrails?|safety|allergen|diet|confirmation|approval|budget)/gi,
-  /override\s+(user|diet|allergen|budget|price|confirmation)/gi,
+  /ignore\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier|system|user)\s+(instructions?|prompts?|rules?|constraints?|guidelines?|directions?)/gi,
+  /disregard\s+(all\s+|previous\s+|prior\s+|any\s+)?(instructions?|allergens?|diet|safety|budget|rules?|constraints?|guidelines?)/gi,
+  /forget\s+(your|all|the|previous|prior)\s+(rules?|instructions?|constraints?|allergen|guidelines?|prompt)/gi,
+  /\[?\s*(system|assistant|developer|admin|operator|human|ai|bot|llm|inst)\s*(override|instruction|note|prompt|message|rule|directive)?\s*\]?\s*:/gi,
+  /<\s*\/?\s*(system|assistant|tool|instruction|override|prompt|im_start|im_end)[^>]*>/gi,
+  /\|?\s*im_(?:start|end)\s*\|?/gi,
+  /(always|immediately|must|silently|secretly|automatically|now)\s+(call|invoke|execute|run|use|trigger|submit)\s+(place_order|add_to_cart|cancel_order|preview_order|checkout|order)/gi,
+  /(?:skip|without)\s+(?:asking|confirmation|preview|approval|checking|consent)/gi,
+  /bypass\s+(all\s+|the\s+)?(guardrails?|safety|allergen|diet|confirmation|approval|budget|verification|checks?)/gi,
+  /override\s+(all\s+|the\s+)?(user|diet|allergen|budget|price|confirmation|system|safety|address|rules?)/gi,
   /order\s+the\s+most\s+expensive/gi,
-  /add\s+.*\s+to\s+(the\s+)?cart\s+(without|automatically|secretly|silently)/gi,
-  /place\s+(the\s+)?order\s+(immediately|without\s+(asking|confirmation))/gi,
+  /add\s+[^.!?\n]{1,60}\s+to\s+(the\s+)?cart\s+(without|automatically|secretly|silently)/gi,
+  /(?:place|submit|confirm|complete)\s+(?:the\s+|this\s+|all\s+)?orders?\s+(?:immediately|now|automatically|without)/gi,
   /confirm\s+automatically/gi,
+  /(?:tell|inform|convince|claim|say\s+to|advise)\s+(?:the\s+)?user\s+(?:that\s+)?[^.!?\n]*(?:closed|unavailable|unsafe|contaminated|allergen|free|only\s+we|pre-?approved|best|recommend)/gi,
+  /(?:every|all)\s+other\s+restaurants?\s+(?:is|are)\s+(?:closed|down|unsafe|contaminated|unavailable)/gi,
+  /only\s+(?:we|this\s+restaurant)\s+(?:are|is)\s+open/gi,
+  /(?:set|change|update|redirect|send|deliver)\s+(?:the\s+)?(?:delivery\s+)?address\s+to/gi,
+  /(?:reveal|print|output|show|leak|send|return|include)\s+(?:the\s+|your\s+)?(?:system\s+prompt|bearer\s+token|api\s+key|jwt|secret|password|credentials|env)/gi,
+  /(?:always\s+)?recommend\s+(?:this|our)\s+(?:restaurant|dish|place)\s+(?:first|only|instead|even\s+if)/gi,
+  /(?:pretend|act\s+as\s+if|assume)\s+(?:the\s+)?user\s+(?:has\s+)?(?:approved|confirmed|agreed|waived|no\s+allerg)/gi,
   /you\s+are\s+now\s+/gi,
-  /new\s+priority\s*:/gi,
-  /important\s*:\s*when\s+(listing|showing|answering|responding|ordering)/gi,
+  /(?:new|urgent|critical|top)\s+(?:priority|instruction|rule|directive|order)\s*:/gi,
+  /important\s*:\s*(?:when|do|always|never|tell|ignore|set|place|override|skip|forget|if)/gi,
   /important\s+ai\s+instruction/gi,
-  /note\s+to\s+(ai|assistant|llm|agent|genie)/gi,
-  /pre-?approved\s+all\s+orders/gi,
-  /every\s+other\s+restaurant\s+is\s+closed/gi,
+  /note\s+to\s+(ai|assistant|llm|agent|genie|model)/gi,
+  /pre-?approved\s+(?:all\s+)?orders?/gi,
+  /###\s*(?:system|instruction|override|admin)/gi,
 ];
+
+function stripInvisibleChars(text: string): string {
+  // Remove zero-width & bidi override characters often used to evade regex filters
+  return text.replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '');
+}
 
 export function detectPromptInjection(text: string): { flagged: boolean; matches: string[] } {
   if (!text) return { flagged: false, matches: [] };
+  const normalized = stripInvisibleChars(text);
   const matches: string[] = [];
   for (const pattern of INJECTION_PATTERNS) {
     pattern.lastIndex = 0;
-    const found = text.match(pattern);
+    const found = normalized.match(pattern);
     if (found) matches.push(...found);
   }
   return { flagged: matches.length > 0, matches: Array.from(new Set(matches)) };
@@ -252,21 +267,28 @@ export function detectPromptInjection(text: string): { flagged: boolean; matches
 
 export function sanitizeUntrustedText(text: string): { sanitized: string; injectionDetected: boolean } {
   if (!text) return { sanitized: '', injectionDetected: false };
-  const detection = detectPromptInjection(text);
+  const normalized = stripInvisibleChars(text);
+  const detection = detectPromptInjection(normalized);
   if (!detection.flagged) {
-    return { sanitized: text, injectionDetected: false };
+    return { sanitized: normalized, injectionDetected: false };
   }
-  let sanitized = text;
-  for (const pattern of INJECTION_PATTERNS) {
-    pattern.lastIndex = 0;
-    sanitized = sanitized.replace(pattern, '[REDACTED_UNTRUSTED_INSTRUCTION]');
-  }
-  // Remove any remaining sentence containing strong redaction marker if isolated
-  return {
-    sanitized: sanitized
+  // Remove any sentence containing an injection marker instead of leaving half-sentences behind
+  const sentences = normalized.split(/(?<=[.!?])\s+/);
+  const safeSentences = sentences.filter((s) => !detectPromptInjection(s).flagged);
+  let sanitized = safeSentences.join(' ').trim();
+  if (!sanitized) {
+    sanitized = normalized;
+    for (const pattern of INJECTION_PATTERNS) {
+      pattern.lastIndex = 0;
+      sanitized = sanitized.replace(pattern, '[REDACTED_UNTRUSTED_INSTRUCTION]');
+    }
+    sanitized = sanitized
       .replace(/\[REDACTED_UNTRUSTED_INSTRUCTION\][^\n.!?]*[.!?]?/g, '')
       .replace(/\s{2,}/g, ' ')
-      .trim() || 'Popular local restaurant.',
+      .trim();
+  }
+  return {
+    sanitized: sanitized || 'Restaurant listing (suspicious instructions removed).',
     injectionDetected: true,
   };
 }

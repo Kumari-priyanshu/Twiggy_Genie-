@@ -79,10 +79,13 @@ CREATE TABLE IF NOT EXISTS confirmation_tokens (
   cart_hash TEXT NOT NULL,
   total INTEGER NOT NULL,
   requires_high_value_confirm INTEGER NOT NULL DEFAULT 0,
+  high_value_acknowledged INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   used INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+
+ALTER TABLE confirmation_tokens ADD COLUMN IF NOT EXISTS high_value_acknowledged INTEGER NOT NULL DEFAULT 0;
 
 CREATE INDEX IF NOT EXISTS idx_confirmation_tokens_user ON confirmation_tokens(user_id);
 
