@@ -889,6 +889,23 @@ function toLlmSchema(node: unknown): unknown {
   );
 }
 
+function previewText(prev: Record<string, unknown>): string {
+  const summary = prev.summary as Record<string, unknown>;
+  const lines = ((summary.items as Array<Record<string, unknown>>) || [])
+    .map((i) => `• **${i.quantity}× ${i.dish_name}** — ₹${i.line_total}`)
+    .join('\n');
+  const highValue = prev.requires_high_value_confirmation
+    ? `\n\nThis is above ₹${HIGH_VALUE_THRESHOLD}, so I will ask you to say yes twice.`
+    : '';
+  return (
+    `Here is your order preview from **${summary.restaurant_name}** (ETA ~${summary.eta_minutes} min):\n\n${lines}\n\n` +
+    `Subtotal: ₹${summary.subtotal} · Delivery: ₹${summary.delivery_fee} · Taxes: ₹${summary.taxes}\n` +
+    `**Total: ₹${summary.total}** · Delivering to *${prev.delivery_address}*` +
+    highValue +
+    `\n\nReply **"yes"** to place this order, or tell me what to change.`
+  );
+}
+
 async function runLlmGenie(
   client: Client,
   user: UserProfile,
@@ -1127,7 +1144,14 @@ IRONCLAD RULES:
         tool_call_id: tc.id,
         content: serialized,
       });
+
+      // Show the preview from code, so the user always sees what "yes" will order.
+      if (tc.function.name === 'preview_order' && data.confirmation_id) {
+        finalReply = previewText(data);
+        streamedLive = false;
+      }
     }
+    if (finalReply) break;
   }
 
   if (!finalReply) finalReply = 'I completed the tool checks — please review your cart and tell me how you’d like to proceed.';
