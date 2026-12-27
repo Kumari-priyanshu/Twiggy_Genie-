@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { extractBearerToken, verifyToken } from '../lib/auth.js';
+import { withChatConstraints } from '../lib/sessionAllergens.js';
 import { DietSchema, OrderStatusSchema, SpiceLevelSchema, type UserProfile } from '../lib/types.js';
 import {
   addToCart,
@@ -467,16 +468,18 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         })
         .passthrough(),
     },
-    async () =>
-      jsonResult({
-        id: user.id,
-        name: user.name,
-        city: user.city,
-        address: user.address,
-        diet: user.diet,
-        allergens: user.allergens,
-        budget: user.budget,
-      })
+    async () => {
+      const effective = await withChatConstraints(user);
+      return jsonResult({
+        id: effective.id,
+        name: effective.name,
+        city: effective.city,
+        address: effective.address,
+        diet: effective.diet,
+        allergens: effective.allergens,
+        budget: effective.budget,
+      });
+    }
   );
 
   return server;

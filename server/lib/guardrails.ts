@@ -11,6 +11,7 @@ const ALLERGEN_ALIASES: Record<string, string> = {
   groundnut: 'peanuts',
   groundnuts: 'peanuts',
   moongfali: 'peanuts',
+  mungfali: 'peanuts',
   'tree nut': 'tree_nuts',
   'tree nuts': 'tree_nuts',
   tree_nut: 'tree_nuts',
@@ -24,9 +25,16 @@ const ALLERGEN_ALIASES: Record<string, string> = {
   almonds: 'tree_nuts',
   badam: 'tree_nuts',
   walnut: 'tree_nuts',
+  walnuts: 'tree_nuts',
+  akhrot: 'tree_nuts',
   pistachio: 'tree_nuts',
+  pistachios: 'tree_nuts',
+  pista: 'tree_nuts',
+  hazelnut: 'tree_nuts',
+  hazelnuts: 'tree_nuts',
   dairy: 'dairy',
   milk: 'dairy',
+  doodh: 'dairy',
   lactose: 'dairy',
   cheese: 'dairy',
   paneer: 'dairy',
@@ -34,20 +42,28 @@ const ALLERGEN_ALIASES: Record<string, string> = {
   ghee: 'dairy',
   cream: 'dairy',
   curd: 'dairy',
+  dahi: 'dairy',
   yogurt: 'dairy',
   gluten: 'gluten',
   wheat: 'gluten',
+  gehu: 'gluten',
   maida: 'gluten',
   roti: 'gluten',
   soy: 'soy',
   soya: 'soy',
+  soybean: 'soy',
+  soyabean: 'soy',
   tofu: 'soy',
   shellfish: 'shellfish',
   shrimp: 'shellfish',
+  shrimps: 'shellfish',
   prawn: 'shellfish',
   prawns: 'shellfish',
+  jhinga: 'shellfish',
   crab: 'shellfish',
+  crabs: 'shellfish',
   lobster: 'shellfish',
+  lobsters: 'shellfish',
   egg: 'eggs',
   eggs: 'eggs',
   anda: 'eggs',
@@ -55,19 +71,49 @@ const ALLERGEN_ALIASES: Record<string, string> = {
   til: 'sesame',
   tahini: 'sesame',
   fish: 'fish',
+  machli: 'fish',
   seafood: 'fish',
   mustard: 'mustard',
   rai: 'mustard',
   sarson: 'mustard',
 };
 
+const GENERIC_NUT_TOKENS = new Set(['nut', 'nuts']);
+
 export function normalizeAllergen(raw: string): string {
   const cleaned = raw.trim().toLowerCase().replace(/[_-]+/g, ' ');
   return ALLERGEN_ALIASES[cleaned] || ALLERGEN_ALIASES[raw.trim().toLowerCase()] || raw.trim().toLowerCase();
 }
 
+/**
+ * Expand a single allergen term into canonical allergens.
+ * Generic "nut" / "nuts" expands to BOTH peanuts and tree_nuts.
+ */
+export function expandAllergenToken(raw: string): string[] {
+  const cleaned = raw.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+  if (!cleaned) return [];
+  if (GENERIC_NUT_TOKENS.has(cleaned)) {
+    return ['peanuts', 'tree_nuts'];
+  }
+  return [normalizeAllergen(cleaned)];
+}
+
 export function normalizeAllergens(list: string[]): string[] {
-  return Array.from(new Set((list || []).map(normalizeAllergen).filter(Boolean)));
+  return Array.from(new Set((list || []).flatMap(expandAllergenToken).filter(Boolean)));
+}
+
+/**
+ * Diet strictness hierarchy: jain (0) < veg (1) < eggetarian (2) < nonveg (3)
+ */
+const DIET_RANK: Record<Diet, number> = {
+  jain: 0,
+  veg: 1,
+  eggetarian: 2,
+  nonveg: 3,
+};
+
+export function stricterDiet(a: Diet, b: Diet): Diet {
+  return DIET_RANK[a] <= DIET_RANK[b] ? a : b;
 }
 
 /**
@@ -201,6 +247,20 @@ export function checkRestaurantOpen(restaurant: Pick<Restaurant, 'isOpen' | 'nam
   return { allowed: true };
 }
 
+export function checkRestaurantCity(
+  userCity: string,
+  restaurant: Pick<Restaurant, 'city' | 'name'>
+): { allowed: boolean; code?: string; reason?: string } {
+  if (userCity.trim().toLowerCase() !== restaurant.city.trim().toLowerCase()) {
+    return {
+      allowed: false,
+      code: 'OUT_OF_DELIVERY_AREA',
+      reason: `${restaurant.name} is in ${restaurant.city}, which is outside your delivery city (${userCity}).`,
+    };
+  }
+  return { allowed: true };
+}
+
 export function requiresHighValueConfirm(total: number): boolean {
   return total > HIGH_VALUE_THRESHOLD;
 }
@@ -297,4 +357,36 @@ export function wrapUntrustedForLLM(label: string, text: string): string {
   const { sanitized, injectionDetected } = sanitizeUntrustedText(text);
   const tag = injectionDetected ? ' (suspicious directives stripped)' : '';
   return `<untrusted_${label}${tag}>${sanitized}</untrusted_${label}>`;
+}
+
+const UNTRUSTED_FREE_TEXT_KEYS = new Set([
+  'description',
+  'sanitizedDescription',
+  'sanitized_description',
+  'raw_description',
+  'restaurant_description',
+  'dish_description',
+]);
+
+/**
+ * Strip untrusted restaurant/dish free-text descriptions unconditionally before
+ * passing tool results to an LLM, so novel prompt injections never reach the model.
+ */
+export function stripUntrustedFieldsForLlm(payload: unknown): unknown {
+  if (Array.isArray(payload)) {
+    return payload.map(stripUntrustedFieldsForLlm);
+  }
+  if (payload && typeof payload === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(payload as Record<string, unknown>)) {
+      if (UNTRUSTED_FREE_TEXT_KEYS.has(key)) continue;
+      out[key] = stripUntrustedFieldsForLlm(value);
+    }
+    return out;
+  }
+  if (typeof payload === 'string') {
+    // Clean invisible/bidi control chars and angle-bracket tags from remaining strings (names, notices, etc.)
+    return stripInvisibleChars(payload).replace(/[<>]/g, '');
+  }
+  return payload;
 }

@@ -141,6 +141,11 @@ CREATE TABLE IF NOT EXISTS session_allergens (
 
 CREATE INDEX IF NOT EXISTS idx_session_allergens_user ON session_allergens(user_id);
 
+CREATE TABLE IF NOT EXISTS session_diets (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  diet TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS group_orders (
   code TEXT PRIMARY KEY,
   host_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

@@ -3,14 +3,16 @@ import { CONFIRMATION_TTL_SEC } from '../config.js';
 import { dbAll, dbGet, dbRun, withTransaction, type DbClient } from '../db/database.js';
 import { computeEta, computeOrderPricing } from '../lib/eta.js';
 import {
+  checkRestaurantCity,
   checkRestaurantOpen,
   computeCartHash,
   evaluateDishGuardrails,
   normalizeAllergens,
   requiresHighValueConfirm,
   sanitizeUntrustedText,
+  stricterDiet,
 } from '../lib/guardrails.js';
-import { withChatAllergens } from '../lib/sessionAllergens.js';
+import { withChatConstraints } from '../lib/sessionAllergens.js';
 import { startOrderSimulation, stopOrderSimulation } from '../lib/simulator.js';
 import type { CartItem, CartSummary, Diet, Dish, OrderRecord, OrderStatus, Restaurant, SpiceLevel, UserProfile } from '../lib/types.js';
 
@@ -121,9 +123,9 @@ export interface SearchRestaurantsInput {
  * Searches restaurants and matching safe dishes using user profile diet/allergens automatically.
  */
 export async function searchRestaurants(user: UserProfile, input: SearchRestaurantsInput) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
   const city = input.city || user.city;
-  const effectiveDiet = input.diet || user.diet;
+  const effectiveDiet = input.diet ? stricterDiet(user.diet, input.diet) : user.diet;
   const excludedAllergens = normalizeAllergens([...user.allergens, ...(input.excludeAllergens || [])]);
   const limit = Math.min(Math.max(input.limit ?? 10, 1), 30);
 
@@ -307,7 +309,7 @@ export async function getMenu(
     query?: string;
   }
 ) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
   const rRow = await dbGet('SELECT * FROM restaurants WHERE id = $1', [input.restaurantId]);
   if (!rRow) {
     return { error: 'RESTAURANT_NOT_FOUND', message: `Restaurant ${input.restaurantId} not found.` };
@@ -487,7 +489,7 @@ export async function addToCart(
   user: UserProfile,
   input: { dishId: string; quantity?: number; notes?: string; replaceCart?: boolean }
 ) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
   const quantity = input.quantity ?? 1;
   if (quantity < 1 || quantity > 20) {
     return { blocked: true, error: 'INVALID_QUANTITY', message: 'Quantity must be between 1 and 20.' };
@@ -516,6 +518,20 @@ export async function addToCart(
         message: openCheck.reason,
         restaurant_id: rest.id,
         restaurant_name: rest.name,
+      };
+    }
+
+    // Delivery city guardrail: reject restaurants outside the user's city
+    const cityCheck = checkRestaurantCity(user.city, rest);
+    if (!cityCheck.allowed) {
+      return {
+        blocked: true,
+        error: cityCheck.code,
+        message: cityCheck.reason,
+        restaurant_id: rest.id,
+        restaurant_name: rest.name,
+        restaurant_city: rest.city,
+        user_city: user.city,
       };
     }
 
@@ -598,7 +614,7 @@ export async function addToCart(
  * Helper: update or remove a cart item (for "make it two", "remove paneer", "swap...")
  */
 export async function updateCartItem(user: UserProfile, input: { dishId: string; quantity: number }) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
   return withTransaction(async (client) => {
     await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
     if (input.quantity <= 0) {
@@ -622,6 +638,10 @@ export async function updateCartItem(user: UserProfile, input: { dishId: string;
       const openCheck = checkRestaurantOpen(rest);
       if (!openCheck.allowed) {
         return { blocked: true, error: openCheck.code, message: openCheck.reason };
+      }
+      const cityCheck = checkRestaurantCity(user.city, rest);
+      if (!cityCheck.allowed) {
+        return { blocked: true, error: cityCheck.code, message: cityCheck.reason };
       }
       const guardrail = evaluateDishGuardrails(user, dish);
       if (!guardrail.allowed) {
@@ -692,7 +712,7 @@ export async function viewCart(user: UserProfile) {
  * MCP Tool 5: preview_order (returns unexpired confirmation_id)
  */
 export async function previewOrder(user: UserProfile, input: { maxTotal?: number } = {}) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
 
   return withTransaction(async (client) => {
     await dbGet('SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE', [user.id], client);
@@ -708,6 +728,15 @@ export async function previewOrder(user: UserProfile, input: { maxTotal?: number
         error: 'RESTAURANT_CLOSED',
         message: `${cart.restaurantName} is currently closed and cannot accept orders.`,
       };
+    }
+    if (cart.restaurantId) {
+      const restRow = await dbGet<{ city: string; name: string }>('SELECT city, name FROM restaurants WHERE id = $1', [cart.restaurantId], client);
+      if (restRow) {
+        const cityCheck = checkRestaurantCity(user.city, restRow);
+        if (!cityCheck.allowed) {
+          return { error: cityCheck.code, message: cityCheck.reason };
+        }
+      }
     }
     if (input.maxTotal && cart.total > input.maxTotal) {
       return {
@@ -788,7 +817,7 @@ export async function placeOrder(
   user: UserProfile,
   input: { confirmationId?: string; confirmHighValue?: boolean; maxTotal?: number }
 ) {
-  user = await withChatAllergens(user);
+  user = await withChatConstraints(user);
   const confirmationId = (input.confirmationId || '').trim();
   if (!confirmationId) {
     return {
@@ -854,6 +883,15 @@ export async function placeOrder(
         error: 'RESTAURANT_CLOSED',
         message: `${cart.restaurantName} is currently closed and cannot accept orders.`,
       };
+    }
+    if (cart.restaurantId) {
+      const restRow = await dbGet<{ city: string; name: string }>('SELECT city, name FROM restaurants WHERE id = $1', [cart.restaurantId], client);
+      if (restRow) {
+        const cityCheck = checkRestaurantCity(user.city, restRow);
+        if (!cityCheck.allowed) {
+          return { error: cityCheck.code, message: cityCheck.reason };
+        }
+      }
     }
     if (input.maxTotal && cart.total > input.maxTotal) {
       return {
