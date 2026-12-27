@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { extractBearerToken, verifyToken } from '../lib/auth.js';
-import type { UserProfile } from '../lib/types.js';
+import { DietSchema, OrderStatusSchema, SpiceLevelSchema, type UserProfile } from '../lib/types.js';
 import {
   addToCart,
   cancelOrder,
@@ -16,6 +16,153 @@ import {
   updateCartItem,
   viewCart,
 } from './tools.js';
+
+const SearchDishSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    price: z.number(),
+    delivery_fee: z.number(),
+    taxes: z.number(),
+    estimated_total: z.number(),
+    diet: DietSchema,
+    jain_friendly: z.boolean(),
+    spice_level: SpiceLevelSchema,
+    allergens: z.array(z.string()),
+    prep_time: z.number(),
+    eta_minutes: z.number(),
+    rating: z.number(),
+  })
+  .passthrough();
+
+const SearchRestaurantItemSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    area: z.string(),
+    city: z.string(),
+    cuisines: z.array(z.string()),
+    rating: z.number(),
+    avg_price_for_two: z.number(),
+    is_open: z.boolean(),
+    pure_veg: z.boolean(),
+    jain_options: z.boolean(),
+    eta_minutes: z.number(),
+    distance_km: z.number(),
+    description: z.string(),
+    injection_flagged: z.boolean(),
+    image_emoji: z.string(),
+    matching_dishes: z.array(SearchDishSchema),
+  })
+  .passthrough();
+
+const MenuRestaurantSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    city: z.string(),
+    area: z.string(),
+    cuisines: z.array(z.string()),
+    rating: z.number(),
+    is_open: z.boolean(),
+    open_hour: z.number(),
+    close_hour: z.number(),
+    eta_minutes: z.number().optional(),
+    distance_km: z.number().optional(),
+    description: z.string().optional(),
+    injection_flagged: z.boolean(),
+    image_emoji: z.string(),
+  })
+  .passthrough();
+
+const MenuDishSchema = z
+  .object({
+    id: z.string(),
+    name: z.string(),
+    description: z.string(),
+    category: z.string(),
+    cuisine: z.string(),
+    diet: DietSchema,
+    jain_friendly: z.boolean(),
+    spice_level: SpiceLevelSchema,
+    allergens: z.array(z.string()),
+    price: z.number(),
+    delivery_fee: z.number(),
+    taxes: z.number(),
+    estimated_total: z.number(),
+    prep_time: z.number(),
+    eta_minutes: z.number(),
+    rating: z.number(),
+    is_bestseller: z.boolean(),
+    guardrail_status: z.enum(['safe', 'blocked_diet', 'blocked_allergen']).optional(),
+    guardrail_reason: z.string().optional(),
+  })
+  .passthrough();
+
+const CartItemSchema = z
+  .object({
+    dish_id: z.string(),
+    dish_name: z.string(),
+    quantity: z.number(),
+    unit_price: z.number(),
+    line_total: z.number(),
+    diet: DietSchema,
+    jain_friendly: z.boolean(),
+    spice_level: SpiceLevelSchema,
+    allergens: z.array(z.string()),
+    notes: z.string(),
+  })
+  .passthrough();
+
+const CartSchema = z
+  .object({
+    restaurant_id: z.string().nullable(),
+    restaurant_name: z.string().nullable(),
+    restaurant_open: z.boolean(),
+    item_count: z.number(),
+    items: z.array(CartItemSchema),
+    subtotal: z.number(),
+    delivery_fee: z.number(),
+    taxes: z.number(),
+    total: z.number(),
+    eta_minutes: z.number().nullable(),
+    requires_high_value_confirmation: z.boolean(),
+  })
+  .passthrough();
+
+const AddedDishSchema = z
+  .object({
+    dish_id: z.string(),
+    dish_name: z.string(),
+    restaurant_name: z.string(),
+    quantity: z.number(),
+    unit_price: z.number(),
+    diet: DietSchema,
+    jain_friendly: z.boolean(),
+    spice_level: SpiceLevelSchema,
+    allergens: z.array(z.string()),
+  })
+  .passthrough();
+
+const OrderItemSchema = z
+  .object({
+    dishId: z.string(),
+    dishName: z.string(),
+    quantity: z.number(),
+    price: z.number(),
+    diet: DietSchema,
+    spiceLevel: SpiceLevelSchema,
+    notes: z.string().optional(),
+  })
+  .passthrough();
+
+const OrderEventSchema = z
+  .object({
+    status: OrderStatusSchema,
+    message: z.string(),
+    timestamp: z.string(),
+  })
+  .passthrough();
 
 function jsonResult(payload: unknown, isError = false) {
   return {
@@ -51,7 +198,17 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         include_closed: z.boolean().optional().describe('Include closed restaurants (default false)'),
         limit: z.number().int().min(1).max(30).optional().describe('Max restaurants to return'),
       },
-      outputSchema: z.object({ city: z.string(), count: z.number(), restaurants: z.array(z.record(z.any())) }).passthrough(),
+      outputSchema: z
+        .object({
+          city: z.string(),
+          applied_diet: DietSchema,
+          applied_excluded_allergens: z.array(z.string()),
+          data_notice: z.string(),
+          count: z.number(),
+          total_matching_restaurants: z.number(),
+          restaurants: z.array(SearchRestaurantItemSchema),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await searchRestaurants(user, {
@@ -85,7 +242,16 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         spice_level: z.enum(['mild', 'medium', 'spicy', 'extra_spicy']).optional(),
         query: z.string().optional().describe('Search within menu'),
       },
-      outputSchema: z.object({ restaurant: z.record(z.any()).optional(), dishes: z.array(z.record(z.any())) }).passthrough(),
+      outputSchema: z
+        .object({
+          restaurant: MenuRestaurantSchema,
+          user_diet: DietSchema,
+          user_allergens: z.array(z.string()),
+          data_notice: z.string(),
+          dish_count: z.number(),
+          dishes: z.array(MenuDishSchema),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await getMenu(user, {
@@ -111,7 +277,15 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         notes: z.string().optional().describe('Optional kitchen instructions'),
         replace_cart: z.boolean().optional().describe('Replace cart if it contains items from another restaurant'),
       },
-      outputSchema: z.object({ cart: z.record(z.any()).optional(), message: z.string().optional() }).passthrough(),
+      outputSchema: z
+        .object({
+          blocked: z.boolean(),
+          added: AddedDishSchema.optional(),
+          cart: CartSchema.optional(),
+          error: z.string().optional(),
+          message: z.string().optional(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await addToCart(user, {
@@ -130,7 +304,7 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     {
       description: 'View the authenticated user current cart, subtotal, delivery fee, taxes, total, ETA, and high-value flag.',
       inputSchema: {},
-      outputSchema: z.object({ items: z.array(z.record(z.any())), total: z.number() }).passthrough(),
+      outputSchema: CartSchema,
     },
     async () => jsonResult(await viewCart(user))
   );
@@ -143,7 +317,19 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
       inputSchema: {
         max_total: z.number().positive().optional().describe('Optional max final payable total in INR (subtotal + delivery + 5% GST)'),
       },
-      outputSchema: z.object({ confirmation_id: z.string(), expires_at: z.string(), summary: z.record(z.any()), requires_high_value_confirmation: z.boolean() }).passthrough(),
+      outputSchema: z
+        .object({
+          confirmation_id: z.string(),
+          expires_at: z.string(),
+          ttl_seconds: z.number(),
+          delivery_address: z.string(),
+          requires_high_value_confirmation: z.boolean(),
+          high_value_warning: z.string().nullable(),
+          budget_warning: z.string().nullable(),
+          summary: CartSchema,
+          next_step: z.string(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await previewOrder(user, { maxTotal: args.max_total });
@@ -161,7 +347,19 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         confirm_high_value: z.boolean().optional().describe('Set true only after user explicitly double-confirms an order above ₹2,000'),
         max_total: z.number().positive().optional().describe('Optional max final payable total in INR (subtotal + delivery + 5% GST)'),
       },
-      outputSchema: z.object({ order_id: z.string(), total: z.number(), eta_minutes: z.number() }).passthrough(),
+      outputSchema: z
+        .object({
+          order_id: z.string(),
+          status: OrderStatusSchema,
+          restaurant_name: z.string().nullable(),
+          total: z.number(),
+          eta_minutes: z.number(),
+          delivery_address: z.string(),
+          placed_at: z.string(),
+          items: z.array(OrderItemSchema),
+          message: z.string(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await placeOrder(user, {
@@ -181,7 +379,19 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
       inputSchema: {
         order_id: z.string().optional().describe('Optional order ID'),
       },
-      outputSchema: z.object({ order_id: z.string(), status: z.string(), timeline: z.array(z.record(z.any())) }).passthrough(),
+      outputSchema: z
+        .object({
+          order_id: z.string(),
+          restaurant_name: z.string(),
+          status: OrderStatusSchema,
+          total: z.number(),
+          eta_minutes: z.number(),
+          delivery_address: z.string(),
+          items: z.array(OrderItemSchema),
+          timeline: z.array(OrderEventSchema),
+          updated_at: z.string(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await trackOrder(user, args.order_id);
@@ -198,7 +408,16 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         order_id: z.string().optional().describe('Optional order ID (defaults to most recent order)'),
         reason: z.string().optional().describe('Cancellation reason'),
       },
-      outputSchema: z.object({ order_id: z.string(), status: z.string(), refund_amount: z.number() }).passthrough(),
+      outputSchema: z
+        .object({
+          order_id: z.string(),
+          status: OrderStatusSchema,
+          restaurant_name: z.string(),
+          refund_amount: z.number(),
+          message: z.string(),
+          cancelled_at: z.string(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await cancelOrder(user, args.order_id, args.reason);
@@ -215,7 +434,14 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
         dish_id: z.string(),
         quantity: z.number().int().min(0).max(20),
       },
-      outputSchema: z.object({ items: z.array(z.record(z.any())).optional(), message: z.string().optional() }).passthrough(),
+      outputSchema: z
+        .object({
+          blocked: z.boolean(),
+          cart: CartSchema.optional(),
+          error: z.string().optional(),
+          message: z.string().optional(),
+        })
+        .passthrough(),
     },
     async (args) => {
       const result = await updateCartItem(user, { dishId: args.dish_id, quantity: args.quantity });
@@ -229,7 +455,17 @@ export function createTwiggyMcpServer(user: UserProfile): McpServer {
     {
       description: 'Get authenticated user diet, allergens, city, address, and default budget.',
       inputSchema: {},
-      outputSchema: z.object({ id: z.string(), diet: z.string(), allergens: z.array(z.string()), budget: z.number() }).passthrough(),
+      outputSchema: z
+        .object({
+          id: z.string(),
+          name: z.string(),
+          city: z.string(),
+          address: z.string(),
+          diet: DietSchema,
+          allergens: z.array(z.string()),
+          budget: z.number(),
+        })
+        .passthrough(),
     },
     async () =>
       jsonResult({
