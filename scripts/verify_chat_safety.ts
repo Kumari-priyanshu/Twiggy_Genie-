@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { runGenieTurn } from '../server/agent/genie.js';
+import { runGenieTurn, matchesRequestedDish } from '../server/agent/genie.js';
 import { closeDb, dbAll, dbGet, dbRun, getDb } from '../server/db/database.js';
 import { createApp } from '../server/index.js';
 import { checkAllergens, stripUntrustedFieldsForLlm } from '../server/lib/guardrails.js';
@@ -547,7 +547,190 @@ async function main() {
       console.log(`PASS  8. add_to_cart rejects cross-city restaurant (${otherCityDish.r_name} in ${otherCityDish.city} for Bengaluru user)`);
     }
 
-    console.log('\nALL 8 CHAT SAFETY VERIFICATIONS PASSED');
+    // ------------------------------------------------------------------
+    // 9. General allergy/intolerance/reaction/exclusion detection +
+    //    confirmation prompt safety net (varied wordings)
+    // ------------------------------------------------------------------
+    {
+      assert.deepEqual(extractChatAllergens('I am gluten intolerant'), ['gluten']);
+      assert.deepEqual(extractChatAllergens('sesame triggers hives for me'), ['sesame']);
+      assert.deepEqual(extractChatAllergens('please leave soy out of my meal'), ['soy']);
+      assert.deepEqual(extractChatAllergens('milk upsets my stomach'), ['dairy']);
+      assert.deepEqual(extractChatAllergens('peanuts se pet kharab hota hai'), ['peanuts']);
+      assert.deepEqual(extractChatAllergens('cut out mustard from my orders'), ['mustard']);
+
+      // Ambiguous novel wording mentioning an allergen (not a food order) -> asks to confirm, adds nothing until answered
+      const u = await createTestUser(baseUrl, { diet: 'nonveg', allergens: [], city: 'Bengaluru', budget: 1500 });
+      const askTurn = await runGenieTurn(u.user, u.token, 'my doctor mentioned shellfish might be risky for me');
+      assert.deepEqual(askTurn.metadata.pendingAllergenConfirm, ['shellfish']);
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), false, 'Must not save before confirmation');
+      assert.equal((await getCartSummary(u.user)).itemCount, 0, 'Must not add anything to cart');
+
+      // Declining with "no" leaves allergies unchanged
+      await runGenieTurn(u.user, u.token, 'no');
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), false, 'No must not save allergen');
+
+      // Asking again -> answering "yes" saves shellfish and places NO order
+      const askAgain = await runGenieTurn(u.user, u.token, 'actually shellfish is a concern for me');
+      assert.deepEqual(askAgain.metadata.pendingAllergenConfirm, ['shellfish']);
+      const confirmAllergy = await runGenieTurn(u.user, u.token, 'yes');
+      assert.equal((await withChatConstraints(u.user)).allergens.includes('shellfish'), true, 'Yes must save confirmed allergen');
+      assert.equal((await listOrdersForUser(u.user)).length, 0, 'Confirming an allergen must never place an order');
+      assert.match(confirmAllergy.reply, /shellfish/i);
+
+      // Direct intolerance/reaction/exclusion phrases work end-to-end via chat
+      await runGenieTurn(u.user, u.token, 'I am gluten intolerant');
+      await runGenieTurn(u.user, u.token, 'milk upsets my stomach');
+      await runGenieTurn(u.user, u.token, 'please leave soy out of my meal');
+      const eff = await withChatConstraints(u.user);
+      for (const a of ['shellfish', 'gluten', 'dairy', 'soy']) {
+        assert.ok(eff.allergens.includes(a), `Expected saved allergen "${a}" (got ${eff.allergens.join(',')})`);
+      }
+      console.log('PASS  9. General allergy/intolerance/reaction/exclusion detection & confirmation safety net (varied wordings)');
+    }
+
+    // ------------------------------------------------------------------
+    // 10. DB-driven dish matching, spelling tolerance, and no modifier drop
+    // ------------------------------------------------------------------
+    {
+      // Spelling tolerance (varied typos, no hardcoded dish list)
+      assert.equal(matchesRequestedDish('Veg Dum Biryani', 'veg briyani'), true);
+      assert.equal(matchesRequestedDish('Veg Manchurian (Regular)', 'veg manchurain'), true);
+      assert.equal(matchesRequestedDish('Chilli Paneer', 'chili panir'), true);
+      assert.equal(matchesRequestedDish('Paneer Butter Masala', 'kadai paneer'), false);
+      assert.equal(matchesRequestedDish('Paneer Butter Masala', 'pepper paneer'), false);
+
+      const u = await createTestUser(baseUrl, { diet: 'veg', allergens: [], city: 'Bengaluru', budget: 1500 });
+      const [baseDish] = await findSafeDish('Bengaluru', 'veg');
+      await mcpCall(baseUrl, u.token, 'add_to_cart', { dish_id: baseDish.id, quantity: 1 });
+      const cartBefore = await getCartSummary(u.user);
+
+      // Asking for an absent modified paneer dish must NOT silently add Paneer Butter Masala
+      const noSub = await runGenieTurn(u.user, u.token, 'smoked peppercorn paneer');
+      assert.equal((await getCartSummary(u.user)).cartHash, cartBefore.cartHash, 'Cart must not change on unmatched modified dish');
+      assert.equal(noSub.toolTrace.some((t) => t.tool === 'add_to_cart' && !t.blocked), false);
+
+      // Bare dish name AND "add <dish>" must find a real multi-word DB dish (e.g. a Manchurian / Chilli dish in Bengaluru)
+      const targetRow = await dbGet<{ id: string; name: string }>(
+        `SELECT d.id, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
+           AND LOWER(d.name) LIKE '%manchurian%' AND d.name NOT LIKE '%(%'
+         LIMIT 1`
+      );
+      assert.ok(targetRow, 'Expected a veg manchurian dish in Bengaluru');
+
+      const bareTurn = await runGenieTurn(u.user, u.token, targetRow.name.toLowerCase());
+      const bareCart = await getCartSummary(u.user);
+      assert.ok(
+        bareCart.items.some((i) => matchesRequestedDish(i.dishName, targetRow.name)),
+        `Bare "${targetRow.name.toLowerCase()}" must add matching dish (got ${bareCart.items.map((i) => i.dishName).join(', ')})`
+      );
+      assert.equal(bareTurn.metadata.awaitingConfirm, true);
+
+      // Also test "add <dish>" with fresh user
+      const uAdd = await createTestUser(baseUrl, { diet: 'veg', allergens: [], city: 'Bengaluru', budget: 1500 });
+      await runGenieTurn(uAdd.user, uAdd.token, `add ${targetRow.name.toLowerCase()}`);
+      const addCart = await getCartSummary(uAdd.user);
+      assert.ok(
+        addCart.items.some((i) => matchesRequestedDish(i.dishName, targetRow.name)),
+        `"add ${targetRow.name.toLowerCase()}" must add matching dish (got ${addCart.items.map((i) => i.dishName).join(', ')})`
+      );
+
+      // Misspelled multi-word biryani search in a city that actually has a veg biryani MUST find it;
+      // and if Bengaluru has none, it must leave the cart empty rather than substituting Rasmalai!
+      const vegBiryaniCityRow = await dbGet<{ city: string; name: string }>(
+        `SELECT r.city, d.name FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
+           AND LOWER(d.name) LIKE '%veg%' AND LOWER(d.name) LIKE '%biryani%'
+         LIMIT 1`
+      );
+      if (vegBiryaniCityRow) {
+        const uTypo = await createTestUser(baseUrl, { diet: 'veg', allergens: [], city: vegBiryaniCityRow.city, budget: 1500 });
+        await runGenieTurn(uTypo.user, uTypo.token, 'order veg briyani');
+        const typoCart = await getCartSummary(uTypo.user);
+        assert.ok(
+          typoCart.items.some((i) => /biryani/i.test(i.dishName)),
+          `Misspelled "order veg briyani" in ${vegBiryaniCityRow.city} must find a biryani dish (got ${typoCart.items.map((i) => i.dishName).join(', ')})`
+        );
+      }
+      // Also confirm Bengaluru (if it has no veg biryani) never substitutes a dessert or other dish!
+      const blrVegBiryani = await dbGet<{ id: string }>(
+        `SELECT d.id FROM dishes d JOIN restaurants r ON r.id = d.restaurant_id
+         WHERE LOWER(r.city) = 'bengaluru' AND r.is_open = 1 AND d.available = 1 AND d.diet = 'veg'
+           AND LOWER(d.name) LIKE '%veg%' AND LOWER(d.name) LIKE '%biryani%'
+         LIMIT 1`
+      );
+      if (!blrVegBiryani) {
+        const uBlrEmpty = await createTestUser(baseUrl, { diet: 'veg', allergens: [], city: 'Bengaluru', budget: 1500 });
+        await runGenieTurn(uBlrEmpty.user, uBlrEmpty.token, 'order veg briyani');
+        assert.equal((await getCartSummary(uBlrEmpty.user)).itemCount, 0, 'Must never substitute Rasmalai/other dish when no veg biryani exists in Bengaluru');
+      }
+      console.log(`PASS  10. DB-driven dish matching & spelling tolerance (bare + "add" + typo + no silent modifier drop)`);
+    }
+
+    // ------------------------------------------------------------------
+    // 11. Read-only availability questions only list options, never mutate cart
+    //     (both rule-based and LLM code gate!)
+    // ------------------------------------------------------------------
+    {
+      const u = await createTestUser(baseUrl, { diet: 'veg', allergens: [], city: 'Bengaluru', budget: 1500 });
+      const questions = [
+        'are there any spicy noodle options?',
+        'what thali places are open?',
+        'kya dosa milta hai?',
+        'could you list some biryani options?',
+      ];
+      for (const q of questions) {
+        const turn = await runGenieTurn(u.user, u.token, q);
+        assert.equal(
+          turn.toolTrace.some((t) => ['add_to_cart', 'update_cart_item', 'preview_order', 'place_order'].includes(t.tool)),
+          false,
+          `Read-only question "${q}" must never mutate cart/orders`
+        );
+        assert.equal((await getCartSummary(u.user)).itemCount, 0, `Cart must stay empty after "${q}"`);
+      }
+
+      // LLM code gate check
+      const [anyDish] = await findSafeDish('Bengaluru', 'veg');
+      const mockQ = await startMockLlmServer((_body, callIdx) => {
+        if (callIdx === 0) {
+          return {
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'tc_q_add',
+                      type: 'function',
+                      function: { name: 'add_to_cart', arguments: JSON.stringify({ dish_id: anyDish.id, quantity: 1 }) },
+                    },
+                  ],
+                },
+              },
+            ],
+          };
+        }
+        return { choices: [{ message: { role: 'assistant', content: 'Listed options only.' } }] };
+      });
+      try {
+        process.env.OPENAI_API_KEY = 'mock-key';
+        process.env.OPENAI_BASE_URL = mockQ.url;
+        process.env.OPENAI_MODEL = 'mock-model';
+        await runGenieTurn(u.user, u.token, 'could you show me what starter options are available?');
+        assert.equal((await getCartSummary(u.user)).itemCount, 0, 'LLM must not add on read-only question');
+        assert.match(JSON.stringify(mockQ.capturedBodies[1]), /READ_ONLY_QUESTION/);
+      } finally {
+        delete process.env.OPENAI_API_KEY;
+        delete process.env.OPENAI_BASE_URL;
+        delete process.env.OPENAI_MODEL;
+        await mockQ.close();
+      }
+      console.log('PASS  11. Read-only availability questions list options only and never mutate cart (rule-based + LLM code gate)');
+    }
+
+    console.log('\nALL 11 CHAT SAFETY VERIFICATIONS PASSED');
   } finally {
     restoreEnv();
     server.close();

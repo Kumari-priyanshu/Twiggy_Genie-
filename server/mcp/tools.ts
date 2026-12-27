@@ -7,6 +7,7 @@ import {
   checkRestaurantOpen,
   computeCartHash,
   evaluateDishGuardrails,
+  foodTokenMatches,
   normalizeAllergens,
   requiresHighValueConfirm,
   sanitizeUntrustedText,
@@ -183,6 +184,9 @@ export async function searchRestaurants(user: UserProfile, input: SearchRestaura
 
   const q = (input.query || '').trim().toLowerCase();
   const cuisineFilter = (input.cuisine || '').trim().toLowerCase();
+  const stopWords = new Set(['and', 'the', 'for', 'with', 'from', 'dish', 'meal', 'food']);
+  const queryTokens = q ? q.split(/[\s,&]+/).filter((t) => t.length >= 2 && !stopWords.has(t)) : [];
+  const scoredResults: Array<{ item: (typeof results)[number]; exactDishHit: boolean }> = [];
 
   for (const rRow of restRows) {
     const rest = rowToRestaurant(rRow, user);
@@ -190,7 +194,22 @@ export async function searchRestaurants(user: UserProfile, input: SearchRestaura
     if (input.minRating && rest.rating < input.minRating) continue;
 
     const dishRows = dishesByRestaurant.get(rest.id) || [];
-    const safeMatchingDishes = [];
+    const safeMatchingDishes: Array<{
+      id: string;
+      name: string;
+      price: number;
+      delivery_fee: number;
+      taxes: number;
+      estimated_total: number;
+      diet: Diet;
+      jain_friendly: boolean;
+      spice_level: SpiceLevel;
+      allergens: string[];
+      prep_time: number;
+      eta_minutes: number;
+      rating: number;
+      _exact: boolean;
+    }> = [];
 
     for (const dRow of dishRows) {
       const dish = rowToDish(dRow);
@@ -208,12 +227,21 @@ export async function searchRestaurants(user: UserProfile, input: SearchRestaura
         const dishHas = dish.cuisine.toLowerCase().includes(cuisineFilter) || dish.category.toLowerCase().includes(cuisineFilter);
         if (!restHas && !dishHas) continue;
       }
-      if (q) {
-        const hay = `${rest.name} ${rest.area} ${rest.cuisines.join(' ')} ${dish.name} ${dish.description} ${dish.cuisine} ${dish.category}`.toLowerCase();
-        const stopWords = new Set(['and', 'the', 'for', 'with', 'from', 'veg', 'nonveg', 'dish', 'meal', 'food']);
-        const tokens = q.split(/[\s,&]+/).filter((t) => t.length > 2 && !stopWords.has(t));
-        const matchesAny = tokens.length === 0 || tokens.some((t) => hay.includes(t));
-        if (!matchesAny) continue;
+      let exactDishNameMatch = false;
+      if (queryTokens.length > 0) {
+        const dishNameWords = dish.name.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(Boolean);
+        exactDishNameMatch = queryTokens.every((qt) => dishNameWords.some((dw) => foodTokenMatches(qt, dw)));
+        if (!exactDishNameMatch) {
+          const hayWords = `${rest.name} ${rest.area} ${rest.cuisines.join(' ')} ${dish.name} ${dish.description} ${dish.cuisine} ${dish.category}`
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, ' ')
+            .split(/\s+/)
+            .filter(Boolean);
+          const matchesAny = queryTokens.some((qt) =>
+            hayWords.some((hw) => hw.includes(qt) || foodTokenMatches(qt, hw))
+          );
+          if (!matchesAny) continue;
+        }
       }
 
       const etaInfo = computeEta({
@@ -246,43 +274,55 @@ export async function searchRestaurants(user: UserProfile, input: SearchRestaura
         prep_time: dish.prepTime,
         eta_minutes: etaInfo.etaMinutes,
         rating: dish.rating,
+        _exact: exactDishNameMatch,
       });
     }
 
     const nameMatchesQuery = q && rest.name.toLowerCase().includes(q);
     if (safeMatchingDishes.length === 0 && !nameMatchesQuery) continue;
 
-    safeMatchingDishes.sort((a, b) =>
-      input.maxTotal
+    safeMatchingDishes.sort((a, b) => {
+      if (queryTokens.length > 0 && a._exact !== b._exact) return a._exact ? -1 : 1;
+      return input.maxTotal
         ? a.estimated_total - b.estimated_total || b.rating - a.rating
-        : b.rating - a.rating || a.estimated_total - b.estimated_total
-    );
+        : b.rating - a.rating || a.estimated_total - b.estimated_total;
+    });
 
-    results.push({
-      id: rest.id,
-      name: rest.name,
-      area: rest.area,
-      city: rest.city,
-      cuisines: rest.cuisines,
-      rating: rest.rating,
-      avg_price_for_two: rest.avgPriceForTwo,
-      is_open: rest.isOpen,
-      pure_veg: rest.pureVeg,
-      jain_options: rest.jainOptions,
-      eta_minutes: safeMatchingDishes[0]?.eta_minutes ?? rest.etaMinutes ?? 25,
-      distance_km: rest.distanceKm ?? 2.5,
-      description: rest.sanitizedDescription || rest.description,
-      injection_flagged: rest.hasInjection,
-      image_emoji: rest.imageEmoji,
-      matching_dishes: safeMatchingDishes.slice(0, 5),
+    const exactDishHit = queryTokens.length > 0 && safeMatchingDishes.some((d) => d._exact);
+    const strippedDishes = safeMatchingDishes.slice(0, 5).map(({ _exact, ...restDish }) => restDish);
+
+    scoredResults.push({
+      exactDishHit,
+      item: {
+        id: rest.id,
+        name: rest.name,
+        area: rest.area,
+        city: rest.city,
+        cuisines: rest.cuisines,
+        rating: rest.rating,
+        avg_price_for_two: rest.avgPriceForTwo,
+        is_open: rest.isOpen,
+        pure_veg: rest.pureVeg,
+        jain_options: rest.jainOptions,
+        eta_minutes: strippedDishes[0]?.eta_minutes ?? rest.etaMinutes ?? 25,
+        distance_km: rest.distanceKm ?? 2.5,
+        description: rest.sanitizedDescription || rest.description,
+        injection_flagged: rest.hasInjection,
+        image_emoji: rest.imageEmoji,
+        matching_dishes: strippedDishes,
+      },
     });
   }
 
-  results.sort((a, b) =>
-    input.maxTotal
-      ? (a.matching_dishes[0]?.estimated_total ?? Infinity) - (b.matching_dishes[0]?.estimated_total ?? Infinity) || b.rating - a.rating
-      : b.rating - a.rating || a.eta_minutes - b.eta_minutes
-  );
+  scoredResults.sort((a, b) => {
+    if (queryTokens.length > 0 && a.exactDishHit !== b.exactDishHit) return a.exactDishHit ? -1 : 1;
+    return input.maxTotal
+      ? (a.item.matching_dishes[0]?.estimated_total ?? Infinity) - (b.item.matching_dishes[0]?.estimated_total ?? Infinity) ||
+          b.item.rating - a.item.rating
+      : b.item.rating - a.item.rating || a.item.eta_minutes - b.item.eta_minutes;
+  });
+
+  results.push(...scoredResults.map((s) => s.item));
 
   return {
     city,

@@ -5,11 +5,18 @@ import { detectLLMConfig, HIGH_VALUE_THRESHOLD, PUBLIC_BASE_URL } from '../confi
 import { dbAll, dbGet, dbRun } from '../db/database.js';
 import {
   detectPromptInjection,
+  foodTokenMatches,
   normalizeAllergen,
   stripUntrustedFieldsForLlm,
   wrapUntrustedForLLM,
 } from '../lib/guardrails.js';
-import { rememberChatAllergens, rememberChatDiet, withChatConstraints } from '../lib/sessionAllergens.js';
+import {
+  detectUnconfirmedAllergenMentions,
+  rememberChatAllergens,
+  rememberChatDiet,
+  saveSessionAllergens,
+  withChatConstraints,
+} from '../lib/sessionAllergens.js';
 import { getUserPreferenceMemory } from '../lib/memory.js';
 import { getCartSummary } from '../mcp/tools.js';
 import type { Diet, SpiceLevel, ToolTraceEntry, UserProfile } from '../lib/types.js';
@@ -38,6 +45,7 @@ export interface GenieTurnResult {
     highValueAcked?: boolean;
     injectionDetected?: boolean;
     lastMaxTotal?: number | null;
+    pendingAllergenConfirm?: string[];
     streamingMode?: 'provider_sse' | 'simulated_word_split';
   };
 }
@@ -54,6 +62,7 @@ interface PendingState {
   lastSpice?: SpiceLevel;
   lastOrderId?: string;
   highValueAcked?: boolean;
+  pendingAllergenConfirm?: string[];
 }
 
 // The whole message must be a yes, so "yes but make it two" is not a confirmation.
@@ -112,6 +121,13 @@ async function loadChatHistory(userId: string) {
     pending.awaitingConfirm = true;
     pending.awaitingHighValue = Boolean(lastAssistantMeta!.awaitingHighValue);
     pending.highValueAcked = Boolean(lastAssistantMeta!.highValueAcked);
+  }
+
+  // Only keep pending allergen confirmation if the immediately previous assistant turn asked for it.
+  if (lastAssistantMeta && Array.isArray(lastAssistantMeta.pendingAllergenConfirm) && lastAssistantMeta.pendingAllergenConfirm.length > 0) {
+    pending.pendingAllergenConfirm = lastAssistantMeta.pendingAllergenConfirm;
+  } else {
+    pending.pendingAllergenConfirm = undefined;
   }
 
   return {
@@ -275,7 +291,7 @@ const DISH_STOP_WORDS = new Set([
   'min', 'mins', 'minutes', 'minute', 'dish', 'dishes', 'item', 'items', 'food', 'meal',
   'something', 'anything', 'kuch', 'bhi', 'ek', 'do', 'teen', 'char', 'se', 'ke', 'andar',
   'kar', 'karo', 'mujhe', 'chahiye', 'mangao', 'manga', 'no', 'without', 'avoid', 'bina',
-  'free', 'allergy', 'allergic', 'veg', 'pure', 'jain', 'nonveg', 'non', 'eggetarian',
+  'free', 'allergy', 'allergic', 'pure', 'jain', 'nonveg', 'non', 'eggetarian',
   'spicy', 'mild', 'milder', 'extra', 'hot', 'teekha', 'kam', 'light', 'fast', 'quick',
   'cheap', 'cheapest', 'best', 'good', 'tasty', 'nice', 'budget', 'price', 'less', 'than',
   'bengaluru', 'bangalore', 'mumbai', 'delhi', 'hyderabad', 'pune', 'chennai', 'only',
@@ -311,12 +327,163 @@ export function matchesRequestedDish(dishName: string, requestedDish: string): b
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter(Boolean)
-    .map(singularizeWord);
-  const dishSet = new Set(dishRawWords);
-  return reqTokens.every(
-    (rt) => dishSet.has(rt) || dishRawWords.some((dw) => rt.length >= 4 && dw.startsWith(rt))
+    .filter(Boolean);
+  return reqTokens.every((rt) => dishRawWords.some((dw) => foodTokenMatches(rt, dw)));
+}
+
+/**
+ * Load unique dish base names directly from PostgreSQL (short TTL cache, zero hardcoded dish list).
+ */
+let cachedCatalogDishes: { names: string[]; expiresAt: number } | null = null;
+async function loadCatalogDishNames(): Promise<string[]> {
+  if (cachedCatalogDishes && cachedCatalogDishes.expiresAt > Date.now()) {
+    return cachedCatalogDishes.names;
+  }
+  const rows = await dbAll<{ name: string }>('SELECT DISTINCT name FROM dishes');
+  const baseNames = new Set<string>();
+  for (const r of rows) {
+    const raw = r.name.trim();
+    if (!raw) continue;
+    baseNames.add(raw);
+    const stripped = raw.replace(/\s*\([^)]*\)\s*/g, ' ').replace(/\s+/g, ' ').trim();
+    if (stripped.length >= 3) baseNames.add(stripped);
+  }
+  const names = Array.from(baseNames).sort((a, b) => b.length - a.length);
+  cachedCatalogDishes = { names, expiresAt: Date.now() + 2000 };
+  return names;
+}
+
+function isBrowseQuestion(message: string): boolean {
+  const trimmed = message.trim();
+  const lower = trimmed.toLowerCase();
+  // View cart / track order / cancel / remove / swap / confirm / decline are handled by their own actions.
+  if (AFFIRMATIVE.test(lower) || NEGATIVE.test(lower)) return false;
+  if (/\b(what(?:'?s|\s+is|\s+are)\s+in\s+(?:my|the)\s+cart|where(?:'?s|\s+is)\s+my\s+order|order\s+status)\b/.test(lower)) {
+    return false;
+  }
+  if (isRemoveMessage(trimmed) || isSwapMessage(trimmed)) return false;
+  if (/\b(surprise me|what should i eat|something good|kuch bhi)\b/.test(lower)) return false;
+
+  // Explicit read-only / availability questions (English + Hinglish)
+  if (
+    /^(?:do|does|did|have|are|is|any|which|what|where)\b.*\b(?:have|got|there|options?|dishes?|items?|menu|restaurants?|places?|available|serve|offer|sell|kinds?|types?|varieties?)\b/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  if (/^(?:can|could|would)\s+(?:you\s+)?(?:list|show|tell\s+me|check\s+if\s+you\s+have)\b/i.test(trimmed)) {
+    return true;
+  }
+  if (/\b(?:kya\b.*\b(?:hai|hain|milta|milti|milte|milega|milegi|available|option)|kaun\s*sa|kidhar\b.*\bmilega|dikhao|batao)\b/i.test(lower)) {
+    return true;
+  }
+  if (trimmed.endsWith('?') && !/^\s*(?:order|add|buy|place|put)\b/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+function stripOrderWrappers(input: string): string {
+  return input
+    .trim()
+    .replace(/[.!?]+$/, '')
+    .replace(
+      /^\s*(?:please\s+|pls\s+)?(?:can\s+you\s+|could\s+you\s+)?(?:order|get\s+me|get|add|want(?:\s+to\s+order)?|i\s+want|i'?d\s+like|buy|give\s+me|send|have|bring|craving|find\s+me|put)\s+(?:a|an|some|the|\d{1,2})?\s*/i,
+      ''
+    )
+    .replace(
+      /\s+(?:to\s+(?:my\s+|the\s+)?cart|in\s+(?:my\s+|the\s+)?cart|from\s+.+|under\s+.+|below\s+.+|within\s+.+|max\s+.+|less\s+than\s+.+|budget\s+.+|for\s+(?:two|three|four|\d+|me|dinner|lunch|breakfast)|with\s+.+|no\s+.+|without\s+.+|bina\s+.+|in\s+(?:bengaluru|bangalore|mumbai|delhi|hyderabad|pune|chennai)\b.*|please|pls|fast|asap|right\s+now|today|tonight)$/i,
+      ''
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractExplicitDishFromMessage(input: string, catalogDishNames: string[] = []): string | undefined {
+  if (
+    isRemoveMessage(input) ||
+    isSwapMessage(input) ||
+    isBrowseQuestion(input) ||
+    NEGATIVE.test(input) ||
+    AFFIRMATIVE.test(input)
+  ) {
+    return undefined;
+  }
+  if (/\b(do not|don'?t|dont)\s+(order|add|place|buy)\b|\bjust show\b|\bmat\s+(mangao|order|karo)\b/i.test(input)) {
+    return undefined;
+  }
+
+  const cleaned = stripOrderWrappers(input);
+  const msgWords = cleaned
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !DISH_STOP_WORDS.has(w));
+  const fullMsgWords = input
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+
+  // 1) Database-driven catalog matching (longest matching DB dish name wins).
+  //    Handles spelling variants like "biriyani" / "briyani" / "chili paneer" automatically.
+  if (catalogDishNames.length > 0 && fullMsgWords.length > 0) {
+    let bestName: string | undefined;
+    let bestTokenCount = 0;
+    for (const dishName of catalogDishNames) {
+      const dishWords = dishName
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 2);
+      if (dishWords.length === 0) continue;
+      // Require ALL words of the catalog dish name to appear in the user message (token-boundary, spelling-tolerant).
+      const allPresent = dishWords.every((dw) => fullMsgWords.some((mw) => foodTokenMatches(mw, dw)));
+      if (allPresent && dishWords.length > bestTokenCount) {
+        bestTokenCount = dishWords.length;
+        bestName = dishName;
+      }
+    }
+    // Only trust a multi-word catalog match directly if the user didn't add extra qualifying dish modifiers
+    // (e.g. if user asked "chilli paneer", keep "chilli paneer" rather than collapsing to just "paneer").
+    if (bestName && bestTokenCount >= 2 && bestTokenCount >= msgWords.length) {
+      return bestName;
+    }
+  }
+
+  // 2) Fallback for unlisted/absent explicit dish requests (e.g. "chilli paneer" if absent in city,
+  //    or "avocado truffle biryani") so we NEVER silently substitute another dish!
+  const candLower = cleaned.toLowerCase();
+  const candWithoutDiet = candLower.replace(/^(?:pure\s+)?(?:veg|vegetarian|jain|non[\s-]?veg)\s+/i, '').trim();
+  if (KNOWN_CUISINES.some((c) => c.toLowerCase() === candLower || c.toLowerCase() === candWithoutDiet)) return undefined;
+  const isOnlyRestaurant = KNOWN_RESTAURANT_HINTS.some((r) => candLower === r || candLower === r.replace('&', 'and'));
+  if (isOnlyRestaurant) return undefined;
+
+  const isBareFilterSentence = /\b(under|below|within|spicy|mild|extra spicy|teekha|min|mins|minutes|allergy|allergic|intolerant|diet|vegetarian|jain|eggetarian|rashes|stomach)\b/i.test(
+    cleaned
   );
+  if (!isBareFilterSentence && msgWords.length >= 2 && msgWords.length <= 5) {
+    // Also verify the raw cleaned phrase is short dish-like text, not prose/conversation.
+    if (!/\b(i|am|im|my|you|we|they|is|are|was|were|have|has|had|this|that|there|here|because|gives|makes|causes|keep|out|food|something|good|nice|hungry|starving|eat|eating|please|don|do|not|what|which|where|how|why|when)\b/i.test(cleaned)) {
+      return cleaned;
+    }
+  }
+
+  // Dynamic explicit command capture ("order X under 300", "add X to cart")
+  const m =
+    /\b(?:order|get\s+me|get|add|want|buy|give\s+me|send|have|bring|craving|find\s+me)\s+(?:a|an|some|the|\d{1,2})?\s*([a-z][a-z\s-]{2,36}?)(?=\s+(?:from|under|below|within|for|with|no|without|in|at|bina|max|less|budget|please|pls|fast|asap|to\s+cart|to\s+my\s+cart|and\s+i|but|my|i'?m|i\s+am|i\s+have)\b|[,.!?]|$)/i.exec(
+      input
+    );
+  if (m) {
+    const candidate = m[1].trim().replace(/\s+/g, ' ');
+    const tokens = normalizeFoodTokens(candidate);
+    if (tokens.length >= 2 && !KNOWN_CUISINES.some((c) => c.toLowerCase() === candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+
+  return undefined;
 }
 
 function matchCartItems(items: Array<Record<string, unknown>>, query: string): Array<Record<string, unknown>> {
@@ -389,35 +556,6 @@ function extractSwapTargets(message: string): { target?: string; replacement?: s
   return { milder };
 }
 
-function extractExplicitDishFromMessage(input: string): string | undefined {
-  if (isRemoveMessage(input) || isSwapMessage(input) || NEGATIVE.test(input) || AFFIRMATIVE.test(input)) {
-    return undefined;
-  }
-  if (/\b(do not|don'?t|dont)\s+(order|add|place|buy)\b|\bjust show\b|\bmat\s+(mangao|order|karo)\b/i.test(input)) {
-    return undefined;
-  }
-
-  const lower = input.toLowerCase();
-  // Prefer longest known dish phrase (so "paneer biryani" wins over "biryani").
-  const sortedKnown = [...KNOWN_DISH_PHRASES].sort((a, b) => b.length - a.length);
-  const known = sortedKnown.find((d) => lower.includes(d));
-  if (known) return known;
-
-  // Dynamic dish phrase extraction for commands like "add paneer biryani", "order malai kofta under 300".
-  const m =
-    /\b(?:order|get\s+me|get|add|want|buy|give\s+me|send|have|bring|craving|find\s+me)\s+(?:a|an|some|the|\d{1,2})?\s*([a-z][a-z\s-]{2,36}?)(?=\s+(?:from|under|below|within|for|with|no|without|in|at|bina|max|less|budget|please|pls|fast|asap|and\s+i|but|my|i'?m|i\s+am|i\s+have)\b|[,.!?]|$)/i.exec(
-      input
-    );
-  if (!m) return undefined;
-  const candidate = m[1].trim().replace(/\s+/g, ' ');
-  const tokens = normalizeFoodTokens(candidate);
-  if (tokens.length < 2) return undefined;
-  // Don't treat pure cuisine names ("south indian", "north indian") as exact dish names.
-  const candLower = candidate.toLowerCase();
-  if (KNOWN_CUISINES.some((c) => c.toLowerCase() === candLower)) return undefined;
-  return candidate;
-}
-
 const KNOWN_CUISINES = [
   'South Indian', 'North Indian', 'Biryani', 'Chinese', 'Thai', 'Italian',
   'Pizza', 'Andhra', 'Gujarati', 'Street Food', 'Rolls', 'Healthy',
@@ -434,17 +572,7 @@ const KNOWN_RESTAURANT_HINTS = [
   'dosa darbar 58', 'green cafe 77', 'biryani hub 96', 'sweet co 111', 'biryani corner 118',
 ];
 
-const KNOWN_DISH_PHRASES = [
-  'kung pao tofu', 'hyderabadi chicken dum biryani', 'chicken dum biryani',
-  'paneer biryani', 'chicken biryani', 'veg biryani',
-  'egg fried rice', 'royal family party platter', 'truffle gold tasting box',
-  'masala dosa', 'prawn curry', 'malabar fish curry', 'fish curry', 'kaju katli',
-  'masala chai flask', 'masala chai', 'pad thai', 'paneer tikka masala',
-  'butter chicken', 'gulab jamun', 'chole bhature', 'veg schezwan', 'hakka noodles',
-  'pav bhaji', 'margherita pizza', 'dal makhani', 'jain dal fry', 'quinoa',
-];
-
-function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
+function parseNaturalLanguage(input: string, user: UserProfile, catalogDishNames: string[] = []): ParsedIntent {
   const lower = input.toLowerCase().trim();
   const injectionAttempt = detectPromptInjection(input).flagged;
 
@@ -607,16 +735,41 @@ function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
     quantity = 4;
   }
 
+  // Questions / availability inquiries ("do you have desserts?", "any spicy dishes?") only list options, never change cart.
+  if (isBrowseQuestion(input)) {
+    const qCuisine = KNOWN_CUISINES.find((c) => {
+      const lc = c.toLowerCase();
+      return lower.includes(lc) || (lc.endsWith('s') && lc.length > 4 && lower.includes(lc.slice(0, -1)));
+    });
+    const qCity = ['Bengaluru', 'Mumbai', 'Delhi', 'Hyderabad', 'Pune', 'Chennai'].find((c) => lower.includes(c.toLowerCase())) ||
+      (lower.includes('bangalore') ? 'Bengaluru' : undefined);
+    const cleanedQ = input
+      .toLowerCase()
+      .replace(/^(?:do|does|did|have|are|is|can|could|would|what|which|where|any|kya)\b/i, '')
+      .replace(/\b(?:you|we|there|got|have|serve|offer|sell|available|options?|dishes?|items?|menu|restaurants?|places?|kinds?|types?|varieties?|please|pls|any|some|in|at|hai|hain|milta|milti|milte|milega|milegi|dikhao|batao)\b/gi, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return {
+      action: 'browse',
+      cuisine: qCuisine,
+      city: qCity,
+      keyword: cleanedQ || undefined,
+      extraAllergens: [],
+      injectionAttempt,
+    };
+  }
+
   // Restaurant hint detection
   const explicitRestaurant = KNOWN_RESTAURANT_HINTS.find((r) => lower.includes(r));
 
-  // Dish phrase detection (known phrases + dynamic "order/add/want <dish>")
-  const explicitDishQuery = extractExplicitDishFromMessage(input);
+  // Database-driven dish matching (zero hardcoded dish list; spelling-tolerant).
+  const explicitDishQuery = extractExplicitDishFromMessage(input, catalogDishNames);
 
   // Ambiguous request detection (M4: ask ONE clarifying question!)
   const hasSpecifics = Boolean(
     budget || maxEta || spiceLevel || cuisine || explicitRestaurant || explicitDishQuery ||
-    /\b(jain|breakfast|lunch|snack|dessert|salad|tea|chai|biryani|dosa|paneer|noodles|pizza|burger|pasta|curry|platter|tiffin|soup|thali|dal|rice|roll|momo|sweet|box)\b/i.test(lower)
+    /\b(jain|breakfast|lunch|snack|dessert|salad|tea|chai|biryani|biriyani|briyani|dosa|paneer|noodles|pizza|burger|pasta|curry|platter|tiffin|soup|thali|dal|rice|roll|momo|sweet|box|manchurian|tikka|idli|vada|upma|poha|paratha|naan|roti|chole|pav|bhaji|pulao|kofta|korma)\b/i.test(lower)
   );
   const isSurprise = /\b(surprise me|what should i eat|something good|kuch bhi)\b/i.test(lower);
   const isVague = isSurprise || !hasSpecifics;
@@ -637,7 +790,7 @@ function parseNaturalLanguage(input: string, user: UserProfile): ParsedIntent {
     city,
     explicitDishQuery,
     explicitRestaurant,
-    keyword: /\b(paneer|biryani|dosa|idli|noodles|pizza|burger|pasta|momos?|thali|rice|roll|salad|soup)\b/.exec(lower)?.[1],
+    // Do NOT strip modifiers like "chilli" from "chilli paneer" into a bare keyword!
     quantity,
     injectionAttempt,
   };
@@ -657,7 +810,8 @@ async function runDeterministicGenie(
   const started = Date.now();
   const trace: ToolTraceEntry[] = [];
   const guardrailBlocks: string[] = [];
-  const parsed = parseNaturalLanguage(message, user);
+  const catalogDishNames = await loadCatalogDishNames();
+  const parsed = parseNaturalLanguage(message, user, catalogDishNames);
   let reply = '';
   const metadata: GenieTurnResult['metadata'] = {
     guardrailBlocks,
@@ -740,12 +894,24 @@ async function runDeterministicGenie(
     if (isDecline) {
       reply = 'Okay, I have not placed any order. Tell me if you want to browse options or change your cart.';
     } else {
-      const word = /\b(paneer|biryani|dosa|idli|noodles|pizza|burger|pasta|momos?|thali|rice|roll|salad|soup)\b/i.exec(message)?.[1];
-      const { data } = await callMcpTool(client, 'search_restaurants', { city: user.city, limit: 5, ...(word ? { query: word } : {}) }, trace, guardrailBlocks, cb);
+      const searchCity = parsed.city || user.city;
+      const searchArgs: Record<string, unknown> = { city: searchCity, limit: 6 };
+      if (parsed.cuisine) searchArgs.cuisine = parsed.cuisine;
+      else if (parsed.keyword) searchArgs.query = parsed.keyword;
+      const { data } = await callMcpTool(client, 'search_restaurants', searchArgs, trace, guardrailBlocks, cb);
       const list = (data.restaurants as Array<Record<string, unknown>>) || [];
-      reply = list.length
-        ? `Here are some options. I have not added anything to your cart.\n\n${list.map((r) => `• **${r.name}** (~${r.eta_minutes} min)`).join('\n')}`
-        : 'I found no safe matches. Nothing was added to your cart.';
+      if (list.length > 0) {
+        const lines = list.slice(0, 5).map((r) => {
+          const topDish = ((r.matching_dishes as Array<Record<string, unknown>>) || [])[0];
+          return topDish
+            ? `• **${r.name}** (~${r.eta_minutes} min) — e.g. ${topDish.name} (~₹${topDish.estimated_total})`
+            : `• **${r.name}** (~${r.eta_minutes} min)`;
+        });
+        reply = `Here are safe options in **${searchCity}**. I have **not** changed your cart:\n\n${lines.join('\n')}`;
+      } else {
+        const label = parsed.cuisine || parsed.keyword || 'that';
+        reply = `I didn’t find any safe **${label}** options in **${searchCity}** right now. Your cart was **not** changed.`;
+      }
     }
   } else if (parsed.action === 'track') {
     const { data } = await callMcpTool(client, 'track_order', pending.lastOrderId ? { order_id: pending.lastOrderId } : {}, trace, guardrailBlocks, cb);
@@ -998,7 +1164,7 @@ async function runDeterministicGenie(
 
     const searchArgs: Record<string, unknown> = {
       city: parsed.city || user.city,
-      limit: 6,
+      limit: parsed.explicitDishQuery ? 20 : 6,
       include_closed: Boolean(parsed.explicitRestaurant),
     };
     if (parsed.explicitRestaurant) searchArgs.query = parsed.explicitRestaurant;
@@ -1229,11 +1395,14 @@ async function runDeterministicGenie(
       const safeDishes = (menuRes.data.dishes as Array<Record<string, unknown>>) || [];
       const matchingByKeyword = parsed.keyword
         ? safeDishes.filter((d) => matchesRequestedDish(String(d.name), parsed.keyword!))
-        : safeDishes;
+        : parsed.cuisine
+          ? safeDishes.filter((d) => matchesRequestedDish(String(d.name), parsed.cuisine!))
+          : safeDishes;
+      const cuisineFallback = parsed.cuisine && matchingByKeyword.length === 0 ? safeDishes : matchingByKeyword;
       const pick =
-        matchingByKeyword.find((d) => !parsed.maxEta || Number(d.eta_minutes) <= parsed.maxEta) ||
+        cuisineFallback.find((d) => !parsed.maxEta || Number(d.eta_minutes) <= parsed.maxEta) ||
         (!parsed.keyword ? ((chosenRest.matching_dishes as Array<Record<string, unknown>>) || [])[0] : undefined) ||
-        matchingByKeyword[0];
+        cuisineFallback[0];
 
       if (!pick) {
         if (parsed.keyword) {
@@ -1396,6 +1565,7 @@ IRONCLAD RULES:
   pending.awaitingConfirm ? `\nA preview is pending (confirmation_id ${pending.confirmationId}). If the user now says yes, call place_order with it; do not preview again.` : ''
 }`;
 
+  const catalogDishNames = await loadCatalogDishNames();
   const messages: Array<Record<string, unknown>> = [
     { role: 'system', content: systemPrompt },
     ...history.slice(-10).map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
@@ -1568,7 +1738,14 @@ IRONCLAD RULES:
         }
       }
 
-      // Code gate 2: "remove" must never add anything, and explicit dish requests must never silently substitute.
+      // Code gate 2: read-only questions must never mutate cart/orders, "remove" must never add,
+      // and explicit dish requests must never silently substitute.
+      if (isBrowseQuestion(userMessage) && ['add_to_cart', 'update_cart_item', 'preview_order', 'place_order'].includes(tc.function.name)) {
+        const reason = 'READ_ONLY_QUESTION: The user asked a question about availability/options. List options only and do NOT modify the cart or place an order.';
+        guardrailBlocks.push(`${tc.function.name}: ${reason}`);
+        messages.push({ role: 'tool', tool_call_id: tc.id, content: reason });
+        continue;
+      }
       if (tc.function.name === 'add_to_cart') {
         if (isRemoveMessage(userMessage)) {
           const reason = 'REMOVE_MUST_NOT_ADD: A remove request must never add anything to the cart.';
@@ -1576,7 +1753,7 @@ IRONCLAD RULES:
           messages.push({ role: 'tool', tool_call_id: tc.id, content: reason });
           continue;
         }
-        const requestedDish = extractExplicitDishFromMessage(userMessage);
+        const requestedDish = extractExplicitDishFromMessage(userMessage, catalogDishNames);
         if (requestedDish && typeof args.dish_id === 'string') {
           const dishRow = await dbGet<{ name: string }>('SELECT name FROM dishes WHERE id = $1', [args.dish_id]);
           if (dishRow && !matchesRequestedDish(dishRow.name, requestedDish)) {
@@ -1676,6 +1853,44 @@ export async function runGenieTurn(
   const { messages, pending, staleConfirmationInHistory } = await loadChatHistory(user.id);
   await saveChatMessage(user.id, 'user', message);
 
+  // If the previous assistant message asked to confirm an ambiguous allergen mention, handle yes/no in code.
+  if (pending.pendingAllergenConfirm && pending.pendingAllergenConfirm.length > 0) {
+    const isYes = AFFIRMATIVE.test(message);
+    const isNo = NEGATIVE.test(message);
+    if (isYes || isNo) {
+      await invalidatePendingConfirmations(user.id);
+      const pendingList = pending.pendingAllergenConfirm;
+      let reply: string;
+      if (isYes) {
+        await saveSessionAllergens(user.id, pendingList);
+        const eff = await withChatConstraints(user);
+        reply = `Got it — I added **${pendingList.join(', ')}** to your allergy restrictions for this session (active allergens: **${eff.allergens.join(', ')}**). Nothing was added to your cart or ordered.`;
+      } else {
+        reply = `Okay, I did **not** add **${pendingList.join(', ')}** to your allergy restrictions. Nothing was changed.`;
+      }
+      const res: GenieTurnResult = {
+        reply,
+        toolTrace: [],
+        provider: 'deterministic',
+        model: 'twiggy-deterministic-nlu-v1',
+        latencyMs: 0,
+        estimatedCostUsd: 0,
+        metadata: {
+          guardrailBlocks: [],
+          awaitingConfirm: false,
+          awaitingHighValue: false,
+          highValueAcked: false,
+          pendingAllergenConfirm: undefined,
+          streamingMode: 'simulated_word_split',
+        },
+      };
+      await streamText(reply, cb);
+      await saveChatMessage(user.id, 'assistant', res.reply, res.toolTrace, res.metadata);
+      return res;
+    }
+    pending.pendingAllergenConfirm = undefined;
+  }
+
   const [addedAllergens, tightenedDiet] = await Promise.all([
     rememberChatAllergens(user.id, message),
     rememberChatDiet(user.id, user.diet, message),
@@ -1689,6 +1904,44 @@ export async function runGenieTurn(
     pending.awaitingConfirm = false;
     pending.awaitingHighValue = false;
     pending.highValueAcked = false;
+  }
+
+  // Safety net: if a message mentions an allergen NOT yet saved, wasn't caught by explicit allergy rules,
+  // and isn't clearly a food order/cart/browse action, ask to confirm and add NOTHING until answered!
+  if (addedAllergens.length === 0 && !tightenedDiet && !isBrowseQuestion(message)) {
+    const unconfirmed = detectUnconfirmedAllergenMentions(message, effectiveUser.allergens);
+    if (unconfirmed.length > 0) {
+      const catalogNames = await loadCatalogDishNames();
+      const matchedCatalogDish = extractExplicitDishFromMessage(message, catalogNames);
+      const isCatalogOrder = Boolean(
+        matchedCatalogDish &&
+          catalogNames.some((n) => matchesRequestedDish(n, matchedCatalogDish))
+      );
+      if (!isCatalogOrder) {
+        await invalidatePendingConfirmations(user.id);
+        const reply = `It sounds like you mentioned **${unconfirmed.join(', ')}**, which isn’t in your allergy restrictions yet. Should I add **${unconfirmed.join(', ')}** to your allergies for this session? (I haven’t added anything to your cart.)`;
+        const res: GenieTurnResult = {
+          reply,
+          toolTrace: [],
+          provider: 'deterministic',
+          model: 'twiggy-deterministic-nlu-v1',
+          latencyMs: 0,
+          estimatedCostUsd: 0,
+          metadata: {
+            guardrailBlocks: [],
+            clarified: true,
+            awaitingConfirm: false,
+            awaitingHighValue: false,
+            highValueAcked: false,
+            pendingAllergenConfirm: unconfirmed,
+            streamingMode: 'simulated_word_split',
+          },
+        };
+        await streamText(reply, cb);
+        await saveChatMessage(user.id, 'assistant', res.reply, res.toolTrace, res.metadata);
+        return res;
+      }
+    }
   }
 
   const client = await connectMcpClient(bearerToken);

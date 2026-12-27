@@ -390,3 +390,60 @@ export function stripUntrustedFieldsForLlm(payload: unknown): unknown {
   }
   return payload;
 }
+
+/**
+ * Normalize a food word to handle plurals, double letters, and common transliteration variants
+ * (e.g. "biriyani" -> "biryani", "chilli"/"chili" -> "chili", "paneer"/"panir" -> "panir").
+ */
+export function canonicalizeFoodWord(raw: string): string {
+  let w = raw.toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!w) return '';
+  if (w.length > 4 && w.endsWith('ies')) w = `${w.slice(0, -3)}y`;
+  else if (w.length > 4 && w.endsWith('es') && /(ch|sh|x|z|s)es$/.test(w)) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith('s') && !w.endsWith('ss')) w = w.slice(0, -1);
+  w = w
+    .replace(/ee/g, 'i')
+    .replace(/oo/g, 'u')
+    .replace(/aa/g, 'a')
+    .replace(/iya/g, 'ya')
+    .replace(/([a-z])\1+/g, '$1');
+  return w;
+}
+
+function damerauLevenshtein(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+      }
+    }
+  }
+  return dp[m][n];
+}
+
+/**
+ * General spelling-tolerant token matcher for dish names and search queries.
+ * Avoids hardcoding specific dish spellings while preventing unrelated short-word collisions.
+ */
+export function foodTokenMatches(reqWord: string, dishWord: string): boolean {
+  const r = canonicalizeFoodWord(reqWord);
+  const d = canonicalizeFoodWord(dishWord);
+  if (!r || !d) return false;
+  if (r === d) return true;
+  if (r.length >= 4 && d.startsWith(r)) return true;
+  if (r[0] === d[0] && Math.abs(r.length - d.length) <= 2) {
+    const maxLen = Math.max(r.length, d.length);
+    const maxDist = maxLen >= 8 ? 2 : maxLen >= 5 ? 1 : 0;
+    if (maxDist > 0 && damerauLevenshtein(r, d) <= maxDist) return true;
+  }
+  return false;
+}
