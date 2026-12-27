@@ -155,3 +155,100 @@ export async function streamChatMessage(
     }
   }
 }
+
+export interface LiveOrderStatusEvent {
+  eventId?: string;
+  orderId: string;
+  userId?: string;
+  status: string;
+  message: string;
+  timestamp: string;
+  replayed?: boolean;
+}
+
+/**
+ * Header-authenticated SSE subscriber for live order tracking with automatic reconnect
+ * and Last-Event-ID replay (keeps JWT out of URL query strings).
+ */
+export function subscribeOrderUpdates(
+  onStatus: (ev: LiveOrderStatusEvent) => void
+): () => void {
+  let stopped = false;
+  let lastEventId = '';
+  let retryMs = 1000;
+  let activeController: AbortController | null = null;
+  let retryTimer: number | null = null;
+
+  const connect = async () => {
+    if (stopped) return;
+    const token = getStoredToken();
+    if (!token) return;
+
+    const controller = new AbortController();
+    activeController = controller;
+    try {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        Authorization: `Bearer ${token}`,
+      };
+      if (lastEventId) headers['Last-Event-ID'] = lastEventId;
+
+      const res = await fetch('/api/orders/stream/live', {
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        if (res.status === 401) return;
+        throw new Error(`SSE HTTP ${res.status}`);
+      }
+
+      retryMs = 1000;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (!stopped) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const chunks = buffer.split('\n\n');
+        buffer = chunks.pop() || '';
+        for (const chunk of chunks) {
+          let id = '';
+          let eventName = 'message';
+          let dataLine = '';
+          for (const line of chunk.split('\n')) {
+            if (line.startsWith('id:')) id = line.slice(3).trim();
+            else if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+          }
+          if (id) lastEventId = id;
+          if (eventName === 'order_status' && dataLine) {
+            try {
+              const parsed = JSON.parse(dataLine) as LiveOrderStatusEvent;
+              if (parsed.eventId) lastEventId = parsed.eventId;
+              onStatus(parsed);
+            } catch {
+              // ignore malformed SSE data
+            }
+          }
+        }
+      }
+    } catch {
+      // reconnect below unless stopped
+    } finally {
+      if (!stopped) {
+        retryTimer = window.setTimeout(connect, retryMs);
+        retryMs = Math.min(retryMs * 2, 10000);
+      }
+    }
+  };
+
+  void connect();
+
+  return () => {
+    stopped = true;
+    activeController?.abort();
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+  };
+}

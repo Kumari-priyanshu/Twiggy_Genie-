@@ -204,8 +204,11 @@ commerceRouter.post('/orders/:id/cancel', requireAuth, async (req: AuthedRequest
 /**
  * G3: Live order status updates pushed via SSE for the authenticated user
  */
-commerceRouter.get('/orders/stream/live', requireAuth, (req: AuthedRequest, res) => {
+commerceRouter.get('/orders/stream/live', requireAuth, async (req: AuthedRequest, res) => {
   const userId = req.user!.id;
+  const lastEventId = String(req.headers['last-event-id'] || '').trim();
+  const sinceParam = typeof req.query.since === 'string' ? req.query.since.trim() : '';
+
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
@@ -213,8 +216,66 @@ commerceRouter.get('/orders/stream/live', requireAuth, (req: AuthedRequest, res)
 
   res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, userId })}\n\n`);
 
-  const onUpdate = (payload: unknown) => {
-    res.write(`event: order_status\ndata: ${JSON.stringify(payload)}\n\n`);
+  // Replay missed events on reconnect using Last-Event-ID (or optional ?since=<iso>)
+  try {
+    if (lastEventId) {
+      const anchor = await dbAll<{ timestamp: string }>(
+        `SELECT e.timestamp FROM order_events e JOIN orders o ON o.id = e.order_id WHERE e.id = $1 AND o.user_id = $2 LIMIT 1`,
+        [lastEventId, userId]
+      );
+      if (anchor[0]?.timestamp) {
+        const missed = await dbAll<{ id: string; order_id: string; status: string; message: string; timestamp: string }>(
+          `SELECT e.id, e.order_id, e.status, e.message, e.timestamp
+           FROM order_events e
+           JOIN orders o ON o.id = e.order_id
+           WHERE o.user_id = $1 AND (e.timestamp > $2 OR (e.timestamp = $2 AND e.id != $3))
+           ORDER BY e.timestamp ASC, e.id ASC`,
+          [userId, anchor[0].timestamp, lastEventId]
+        );
+        for (const ev of missed) {
+          res.write(
+            `id: ${ev.id}\nevent: order_status\ndata: ${JSON.stringify({
+              eventId: ev.id,
+              orderId: ev.order_id,
+              userId,
+              status: ev.status,
+              message: ev.message,
+              timestamp: ev.timestamp,
+              replayed: true,
+            })}\n\n`
+          );
+        }
+      }
+    } else if (sinceParam) {
+      const missed = await dbAll<{ id: string; order_id: string; status: string; message: string; timestamp: string }>(
+        `SELECT e.id, e.order_id, e.status, e.message, e.timestamp
+         FROM order_events e
+         JOIN orders o ON o.id = e.order_id
+         WHERE o.user_id = $1 AND e.timestamp > $2
+         ORDER BY e.timestamp ASC, e.id ASC`,
+        [userId, sinceParam]
+      );
+      for (const ev of missed) {
+        res.write(
+          `id: ${ev.id}\nevent: order_status\ndata: ${JSON.stringify({
+            eventId: ev.id,
+            orderId: ev.order_id,
+            userId,
+            status: ev.status,
+            message: ev.message,
+            timestamp: ev.timestamp,
+            replayed: true,
+          })}\n\n`
+        );
+      }
+    }
+  } catch (err) {
+    console.error('[SSE] Error replaying missed order events:', err);
+  }
+
+  const onUpdate = (payload: { eventId?: string }) => {
+    const idLine = payload?.eventId ? `id: ${payload.eventId}\n` : '';
+    res.write(`${idLine}event: order_status\ndata: ${JSON.stringify(payload)}\n\n`);
   };
 
   orderEvents.on(`user:${userId}`, onUpdate);

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BarChart3, MessageSquare, Package, ShieldCheck, Store, User, UtensilsCrossed } from 'lucide-react';
-import { api, getStoredToken, setStoredToken, streamChatMessage } from './api';
+import { api, getStoredToken, setStoredToken, streamChatMessage, subscribeOrderUpdates } from './api';
 import { AuthModal } from './components/AuthModal';
 import { BrowsePanel } from './components/BrowsePanel';
 import { CartPanel } from './components/CartPanel';
@@ -61,27 +61,24 @@ export default function App() {
     api.getHistory().then((h) => setMessages(h.messages)).catch(() => {});
     refreshAll();
 
-    // G3: Live order tracking pushed directly into the chat & orders panel via SSE!
-    const token = getStoredToken();
-    const es = new EventSource(`/api/orders/stream/live?token=${encodeURIComponent(token || '')}`);
-    es.addEventListener('order_status', (ev) => {
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as { orderId: string; status: string; message: string; timestamp: string };
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `live_${Date.now()}_${Math.random()}`,
-            role: 'system',
-            content: `🛵 Live Update (${data.orderId}): ${data.status.replace(/_/g, ' ')} — ${data.message}`,
-            createdAt: data.timestamp,
-          },
-        ]);
-        api.getOrders().then((o) => setOrders(o.orders)).catch(() => {});
-      } catch {
-        // ignore
-      }
+    // G3: Header-authenticated live order tracking over SSE with Last-Event-ID reconnect replay
+    const seenEventIds = new Set<string>();
+    const unsubscribe = subscribeOrderUpdates((data) => {
+      const dedupeKey = data.eventId || `${data.orderId}:${data.status}:${data.timestamp}`;
+      if (seenEventIds.has(dedupeKey)) return;
+      seenEventIds.add(dedupeKey);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `live_${dedupeKey}`,
+          role: 'system',
+          content: `🛵 Live Update (${data.orderId}): ${data.status.replace(/_/g, ' ')} — ${data.message}`,
+          createdAt: data.timestamp,
+        },
+      ]);
+      api.getOrders().then((o) => setOrders(o.orders)).catch(() => {});
     });
-    return () => es.close();
+    return unsubscribe;
   }, [user, refreshAll]);
 
   const handleSend = async (text: string) => {

@@ -34,6 +34,7 @@ export function startOrderSimulation(orderId: string, userId: string) {
       void (async () => {
         try {
           const now = new Date().toISOString();
+          const eventId = `evt_${crypto.randomUUID().slice(0, 8)}`;
           const advanced = await withTransaction(async (client) => {
             const updated = await dbRun(
               `UPDATE orders
@@ -45,7 +46,7 @@ export function startOrderSimulation(orderId: string, userId: string) {
             if (updated === 0) return false;
             await dbRun(
               'INSERT INTO order_events (id, order_id, status, message, timestamp) VALUES ($1, $2, $3, $4, $5)',
-              [`evt_${crypto.randomUUID().slice(0, 8)}`, orderId, step.status, step.message, now],
+              [eventId, orderId, step.status, step.message, now],
               client
             );
             return true;
@@ -57,6 +58,7 @@ export function startOrderSimulation(orderId: string, userId: string) {
           }
 
           const payload = {
+            eventId,
             orderId,
             userId,
             status: step.status,

@@ -15,7 +15,7 @@ export interface AuthedRequest extends Request {
 
 export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   try {
-    const token = extractBearerToken(req.headers.authorization) || (typeof req.query.token === 'string' ? req.query.token : null);
+    const token = extractBearerToken(req.headers.authorization);
     if (!token) {
       res.status(401).json({ error: 'Authentication required' });
       return;
