@@ -5,6 +5,7 @@ import path from 'node:path';
 import { detectLLMConfig, PORT, ROOT_DIR } from './config.js';
 import { checkDbHealth, closeDb } from './db/database.js';
 import { loadDataset } from './db/loadDataset.js';
+import { resumePendingOrderSimulations } from './lib/simulator.js';
 import { handleMcpRequest } from './mcp/server.js';
 import { authRouter } from './routes/auth.js';
 import { chatRouter } from './routes/chat.js';
@@ -14,6 +15,7 @@ import { groupRouter } from './routes/group.js';
 
 export async function createApp() {
   await loadDataset(false);
+  await resumePendingOrderSimulations();
 
   const app = express();
   app.use(cors({ origin: true, credentials: true }));

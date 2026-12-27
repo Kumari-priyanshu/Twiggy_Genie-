@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { ORDER_SIM_STEP_MS } from '../config.js';
-import { dbRun, withTransaction } from '../db/database.js';
+import { dbAll, dbRun, withTransaction } from '../db/database.js';
 import type { OrderStatus } from './types.js';
 
 export const orderEvents = new EventEmitter();
@@ -14,6 +14,8 @@ const LIFECYCLE: Array<{ status: OrderStatus; message: string }> = [
   { status: 'DELIVERED', message: 'Order delivered! Enjoy your meal.' },
 ];
 
+const STATUS_SEQUENCE: OrderStatus[] = ['PLACED', ...LIFECYCLE.map((s) => s.status)];
+
 const activeTimers = new Map<string, NodeJS.Timeout[]>();
 
 export function stopOrderSimulation(orderId: string) {
@@ -24,11 +26,17 @@ export function stopOrderSimulation(orderId: string) {
   }
 }
 
-export function startOrderSimulation(orderId: string, userId: string) {
+export function startOrderSimulation(orderId: string, userId: string, currentStatus: OrderStatus = 'PLACED') {
   stopOrderSimulation(orderId);
+  if (currentStatus === 'DELIVERED' || currentStatus === 'CANCELLED') return;
+
+  const currentIdx = STATUS_SEQUENCE.indexOf(currentStatus);
+  const remainingSteps = currentIdx >= 0 ? LIFECYCLE.slice(currentIdx) : LIFECYCLE;
+  if (remainingSteps.length === 0) return;
+
   const timers: NodeJS.Timeout[] = [];
 
-  LIFECYCLE.forEach((step, idx) => {
+  remainingSteps.forEach((step, idx) => {
     const delay = ORDER_SIM_STEP_MS * (idx + 1);
     const timer = setTimeout(() => {
       void (async () => {
@@ -80,4 +88,21 @@ export function startOrderSimulation(orderId: string, userId: string) {
   });
 
   activeTimers.set(orderId, timers);
+}
+
+/**
+ * Resumes simulation for every in-flight order (not DELIVERED or CANCELLED) on server startup,
+ * continuing from its current persisted PostgreSQL status without regressing or duplicating steps.
+ */
+export async function resumePendingOrderSimulations(): Promise<number> {
+  const activeOrders = await dbAll<{ id: string; user_id: string; status: OrderStatus }>(
+    `SELECT id, user_id, status FROM orders WHERE status NOT IN ('DELIVERED', 'CANCELLED')`
+  );
+  for (const order of activeOrders) {
+    startOrderSimulation(order.id, order.user_id, order.status);
+  }
+  if (activeOrders.length > 0) {
+    console.log(`[Simulator] Resumed ${activeOrders.length} active order(s) from current status.`);
+  }
+  return activeOrders.length;
 }
