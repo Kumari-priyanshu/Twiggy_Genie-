@@ -103,7 +103,41 @@ npx @modelcontextprotocol/inspector
 - **URL:** `http://localhost:3001/mcp` (or `https://<your-render-app>.onrender.com/mcp`)
 - **Header:** `Authorization: Bearer <TOKEN>`
 
-### 3. Exposed MCP Tools (10 total, all with Zod `inputSchema` & `outputSchema`)
+### 3. Connect Cursor (`.cursor/mcp.json`)
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "url": "http://localhost:3001/mcp",
+      "headers": {
+        "Authorization": "Bearer <TOKEN>"
+      }
+    }
+  }
+}
+```
+Replace `http://localhost:3001/mcp` with your deployed `https://<your-render-app>.onrender.com/mcp` URL when connecting to Render.
+
+### 4. Connect Claude Desktop (`claude_desktop_config.json` via `mcp-remote`)
+```json
+{
+  "mcpServers": {
+    "twiggy": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "http://localhost:3001/mcp",
+        "--header",
+        "Authorization: Bearer <TOKEN>"
+      ]
+    }
+  }
+}
+```
+*(Config file location: macOS `~/Library/Application Support/Claude/claude_desktop_config.json`, Windows `%APPDATA%\Claude\claude_desktop_config.json`.)*
+
+### 5. Exposed MCP Tools (10 total, all with Zod `inputSchema` & `outputSchema`)
 
 Error payloads return `isError: true` as text only (omitting `structuredContent`) so strict MCP clients do not fail `outputSchema` validation.
 
