@@ -12,8 +12,15 @@ export const DATABASE_URL = process.env.DATABASE_URL || '';
 
 export const PORT = Number(process.env.PORT || 3001);
 export const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}`;
-export const JWT_SECRET = process.env.JWT_SECRET ||
-  (process.env.NODE_ENV === 'production' ? crypto.randomBytes(32).toString('hex') : 'twiggy-genie-dev-secret');
+export const JWT_SECRET = (() => {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET.trim()) {
+    return process.env.JWT_SECRET.trim();
+  }
+  console.warn(
+    '[Config] WARNING: JWT_SECRET is not set. Using a random per-start secret; all existing logins/tokens will expire on every server restart.'
+  );
+  return crypto.randomBytes(32).toString('hex');
+})();
 export const ORDER_SIM_STEP_MS = Number(process.env.ORDER_SIM_STEP_MS || 6000);
 export const CONFIRMATION_TTL_SEC = Number(process.env.CONFIRMATION_TTL_SEC || 300);
 export const HIGH_VALUE_THRESHOLD = Number(process.env.HIGH_VALUE_THRESHOLD || 2000);

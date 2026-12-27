@@ -67,7 +67,7 @@ npm start
 | --- | --- | --- | --- |
 | `DATABASE_URL` | **Yes** | — | PostgreSQL connection string (`render.yaml` wires this via `fromDatabase`). |
 | `DATABASE_SSL` | No | Auto | Force TLS (`true`/`false`). Auto-enables for `.render.com`, `.amazonaws.com`, `.neon.tech`, `.supabase.co`, or `sslmode=require`; disabled for `localhost` and Render internal hostnames (`dpg-*-a`). |
-| `JWT_SECRET` | Prod | Dev fallback | HS256 signing secret. Random per-boot secret in `NODE_ENV=production` if unset; `render.yaml` sets `generateValue: true`. |
+| `JWT_SECRET` | Prod | Random/start | HS256 signing secret. Without `JWT_SECRET`, a random per-start secret is generated with a warning and **all logins expire on every server restart**. `render.yaml` sets `generateValue: true`. |
 | `PORT` | No | `3001` | HTTP server port. |
 | `NODE_ENV` | Prod | — | Set to `production` in `render.yaml`. |
 | `PUBLIC_BASE_URL` | No | `http://localhost:${PORT}` | Base URL used by Genie's internal MCP client. |
