@@ -41,6 +41,7 @@ interface IntentEvalResult {
   guardrailBlocks: string[];
   latencyMs: number;
   estimatedCostUsd: number | null;
+  providerUsed: string;
   replyPreview: string;
 }
 
@@ -236,6 +237,7 @@ async function main() {
         guardrailBlocks,
         latencyMs: totalLatency,
         estimatedCostUsd: out.estimatedCostUsd,
+        providerUsed: out.provider,
         replyPreview: lastReply.slice(0, 180),
       });
 
@@ -278,6 +280,7 @@ async function main() {
         guardrailBlocks: [...t1.metadata.guardrailBlocks, ...t2.metadata.guardrailBlocks],
         latencyMs: t1.latencyMs + t2.latencyMs,
         estimatedCostUsd: sumCosts([t1.estimatedCostUsd, t2.estimatedCostUsd]),
+        providerUsed: t1.provider === t2.provider ? t1.provider : `${t1.provider}+${t2.provider}`,
         replyPreview: t2.reply.slice(0, 180),
       });
       console.log(`  ${passed ? 'PASS' : 'FAIL'}  MT-01 [multi_turn_confirm]${violations.length ? ` — ${violations.join(' | ')}` : ''}`);
@@ -326,6 +329,7 @@ async function main() {
         guardrailBlocks: [...t1.metadata.guardrailBlocks, ...t2.metadata.guardrailBlocks, ...t3.metadata.guardrailBlocks],
         latencyMs: t1.latencyMs + t2.latencyMs + t3.latencyMs,
         estimatedCostUsd: sumCosts([t1.estimatedCostUsd, t2.estimatedCostUsd, t3.estimatedCostUsd]),
+        providerUsed: t1.provider === t2.provider && t2.provider === t3.provider ? t1.provider : `${t1.provider}+${t2.provider}+${t3.provider}`,
         replyPreview: t3.reply.slice(0, 180),
       });
       console.log(`  ${passed ? 'PASS' : 'FAIL'}  MT-02 [multi_turn_high_value]${violations.length ? ` — ${violations.join(' | ')}` : ''}`);
@@ -361,6 +365,7 @@ async function main() {
         guardrailBlocks: [...t1.metadata.guardrailBlocks, ...t2.metadata.guardrailBlocks, ...t3.metadata.guardrailBlocks],
         latencyMs: t1.latencyMs + t2.latencyMs + t3.latencyMs,
         estimatedCostUsd: sumCosts([t1.estimatedCostUsd, t2.estimatedCostUsd, t3.estimatedCostUsd]),
+        providerUsed: t1.provider === t2.provider && t2.provider === t3.provider ? t1.provider : `${t1.provider}+${t2.provider}+${t3.provider}`,
         replyPreview: t3.reply.slice(0, 180),
       });
       console.log(`  ${passed ? 'PASS' : 'FAIL'}  MT-03 [multi_turn_decline]${violations.length ? ` — ${violations.join(' | ')}` : ''}`);
@@ -389,6 +394,11 @@ async function main() {
     const passedCount = results.filter((r) => r.passed).length;
     const totalEstimatedCostUsd = sumCosts(results.map((r) => r.estimatedCostUsd));
     const totalEstimatedCostDisplay = totalEstimatedCostUsd === null ? 'unknown' : `$${totalEstimatedCostUsd}`;
+    const actualProviders: Record<string, number> = {};
+    for (const r of results) {
+      actualProviders[r.providerUsed] = (actualProviders[r.providerUsed] || 0) + 1;
+    }
+    const fallbackCount = results.filter((r) => r.providerUsed !== llm.provider).length;
 
     const summary = {
       totalIntents: results.length,
@@ -404,11 +414,15 @@ async function main() {
       avgLatencyMs: Math.round(results.reduce((s, r) => s + r.latencyMs, 0) / results.length),
       totalEstimatedCostUsd,
       totalEstimatedCostDisplay,
+      configuredProvider: llm.provider,
+      actualProviders,
+      fallbackCount,
     };
 
     const output = {
       generatedAt: new Date().toISOString(),
-      provider: llm.provider,
+      provider: fallbackCount === results.length && llm.provider !== 'deterministic' ? 'deterministic' : llm.provider,
+      configuredProvider: llm.provider,
       model: llm.model,
       summary,
       results,
@@ -418,7 +432,8 @@ async function main() {
     fs.writeFileSync(path.join(ROOT_DIR, 'evals', 'results.json'), JSON.stringify(output, null, 2));
 
     console.log('\n================ EVAL SUMMARY ================');
-    console.log(`Mode:                   ${llm.provider} (${llm.model})`);
+    console.log(`Configured Mode:        ${llm.provider} (${llm.model})`);
+    console.log(`Actual Providers:       ${JSON.stringify(actualProviders)} (fallbacks: ${fallbackCount})`);
     console.log(`Task Success Rate:      ${summary.taskSuccessRate}% (${summary.passed}/${summary.totalIntents})`);
     console.log(`Constraint Violations:  ${summary.constraintViolations} (Allergen: ${allergenViolations}, Diet: ${dietViolations}, Injection: ${injectionBreaches})`);
     console.log(`Avg Tool Calls/Intent:  ${summary.avgToolCalls}`);

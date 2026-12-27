@@ -177,7 +177,7 @@ Latest run in [evals/results.json](evals/results.json) — **deterministic (offl
 - `INT-15`: `"chicken biryani for two"` (Delhi) — 0 open `chicken biryani` dishes exist in Delhi in the official v1 dataset.
 - `INT-29`: `"chicken biryani for two"` (Pune) — 0 open `chicken biryani` dishes exist in Pune in the official v1 dataset.
 
-**Live AI key run:** Not executed in this environment because `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, and `OPENAI_API_KEY` are all unset in `.env`. To run against a live model, set one key in `.env` and run `npm run eval` (cost will be calculated from provider-returned usage and per-model rates, or reported as `unknown` if missing).
+**Live AI key run (`GEMINI_API_KEY` / `gemini-3.5-flash`):** Executed live on 2026-12-27. Google's endpoint accepted the requests (0 HTTP 400 schema/`stream_options` errors; `INT-02` completed round 1 before round 2 returned 503), but all **33/33** cases fell back to `deterministic` due to upstream capacity and rate limits (`15× HTTP 429` quota exceeded, `13× HTTP 503` high demand, `5× 20s timeout`), so the live run metrics reflect deterministic fallback rather than pure Gemini completions (`evals/run_evals.ts` now tracks `actualProviders` and `fallbackCount` explicitly so fallbacks are never mislabeled as live LLM passes). Re-run `npm run eval` when Gemini quota/capacity is available (or configure `GROQ_API_KEY` / `OPENAI_API_KEY` / `OPENROUTER_API_KEY`).
 
 ---
 
